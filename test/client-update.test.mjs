@@ -302,6 +302,96 @@ test("current error history is displayed and opens its diagnostics", async () =>
 	page.cleanup();
 });
 
+test("surface keeps only the newest pending failure while history keeps older pending and covered records", async () => {
+	const page = mountStatus({
+		ok: true, stage: "installed", inProgress: false, lastFailure: null
+	}, {
+		failureHistory: { ok: true, failures: [
+			{ id: "latest", kind: "dsh", target: "0.2.3-alpha.4", stage: "preflight", summary: "最新待处理", finishedAt: 3000, superseded: false, checks: [] },
+			{ id: "older-pending", kind: "dsh", target: "0.2.3-alpha.4", stage: "preflight", summary: "较早待处理", finishedAt: 2000, superseded: false, checks: [] },
+			{ id: "covered", kind: "dsh", target: "0.2.3-alpha.2", stage: "preflight", summary: "已覆盖旧记录", finishedAt: 1000, superseded: true, checks: [] }
+		] }
+	});
+	await page.flush();
+	await page.flush();
+	const panel = findNode(page.render(), node => node.props?.className?.includes("dsh-about-history-panel"));
+	assert(panel, "表面保留一个最新待处理记录");
+	assert.match(JSON.stringify(panel), /最新待处理/);
+	assert.doesNotMatch(JSON.stringify(panel), /较早待处理/);
+	assert.doesNotMatch(JSON.stringify(panel), /已覆盖旧记录/);
+	const trigger = findNode(page.render(), node => node.props?.["aria-haspopup"] === "dialog");
+	await trigger.props.onClick();
+	await page.flush();
+	const dialog = findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-history-title");
+	assert(dialog);
+	const list = findNode(dialog, node => node.props?.className?.includes("dsh-about-history-dialog-list"));
+	assert(list);
+	assert.equal((JSON.stringify(list).match(/className":"dsh-about-history-item/g) || []).length, 3);
+	const olderPending = findNode(list, node => node.props?.className?.includes("dsh-about-history-item") && JSON.stringify(node).includes("较早待处理"));
+	assert(olderPending);
+	assert.doesNotMatch(olderPending.props.className, /dsh-about-history-item-old/, "未处理的较早记录仍保持亮色");
+	const covered = findNode(list, node => node.props?.className?.includes("dsh-about-history-item") && JSON.stringify(node).includes("已覆盖旧记录"));
+	assert(covered);
+	assert.match(covered.props.className, /dsh-about-history-item-old/, "已处理记录在历史中发灰");
+	page.cleanup();
+});
+
+test("a visible failure card does not duplicate the pending list on the surface", async () => {
+	const failure = {
+		id: "visible", kind: "dsh", target: "0.2.3-alpha.4", stage: "preflight", summary: "当前失败",
+		finishedAt: 3000, superseded: false, checks: []
+	};
+	const page = mountStatus({
+		ok: true, stage: "installed", inProgress: false, lastFailure: failure
+	}, {
+		failureHistory: { ok: true, failures: [
+			failure,
+			{ id: "older-pending", kind: "dsh", target: "0.2.3-alpha.4", stage: "preflight", summary: "较早待处理", finishedAt: 2000, superseded: false, checks: [] }
+		] }
+	});
+	await page.flush();
+	await page.flush();
+	assert.equal(findNode(page.render(), node => node.props?.className?.includes("dsh-about-history-panel")), null, "不重复渲染待处理列表");
+	assert(findNode(page.render(), node => node.props?.className?.includes("dsh-about-failure-card")), "仅保留一个最新失败卡片");
+	const trigger = findNode(page.render(), node => node.props?.["aria-haspopup"] === "dialog");
+	await trigger.props.onClick();
+	await page.flush();
+	const dialog = findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-history-title");
+	assert.match(JSON.stringify(dialog), /较早待处理/, "较早的待处理记录仍在报错历史中");
+	page.cleanup();
+});
+
+test("copy diagnostic keeps action buttons in place and shows feedback above them", async () => {
+	const copied = [];
+	const page = mountStatus({
+		ok: true, stage: "installed", inProgress: false,
+		lastFailure: {
+			id: "copy-layout", kind: "dsh", target: "0.2.3-alpha.4", stage: "preflight", summary: "npm 安装失败",
+			finishedAt: 2000, superseded: false, checks: []
+		}
+	}, { clipboard: { async writeText(text) { copied.push(text); } } });
+	await page.flush();
+	await page.flush();
+	const view = findNode(page.render(), node => node.type === "button" && node.children?.includes("查看详细诊断"));
+	assert(view);
+	await view.props.onClick();
+	await page.flush();
+	const dialog = findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-failure-title");
+	assert(dialog);
+	const copy = findNode(dialog, node => node.type === "button" && node.children?.includes("复制诊断"));
+	await copy.props.onClick();
+	await page.flush();
+	const updatedDialog = findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-failure-title");
+	const actions = findNode(updatedDialog, node => node.props?.className === "dsh-about-dialog-actions");
+	assert(actions);
+	assert(actions.children.filter(Boolean).every((child) => child.type === "button"), "复制状态不应插入按钮行");
+	const status = findNode(updatedDialog, node => node.props?.className === "dsh-about-copy-status");
+	assert(status);
+	assert.equal(status.children[0], "诊断已复制");
+	assert.match(copied[0], /【DSH 更新失败诊断报告与修复请求】/);
+	page.cleanup();
+});
+
 test("the surface lists only pending errors while the history menu lists all", async () => {
 	const page = mountStatus({
 		ok: true, stage: "installed", inProgress: false, lastFailure: null

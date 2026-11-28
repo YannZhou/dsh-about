@@ -11,7 +11,7 @@ import { runCommand } from "../lib/process-runner.mjs";
 import { startUpdateJob, waitForUpdateJob } from "../lib/update-jobs.mjs";
 import { acquireUpdateLock, releaseUpdateLock, readUpdateStatus, writeJsonAtomic, readJson, processIdentity, ownerAlive, sleep } from "../lib/update-state.mjs";
 import { launchBackground } from "../lib/background-launch.mjs";
-import { lastUpdateFailure, recordUpdateFailure, updateFailureHistory } from "../lib/update-diagnostics.mjs";
+import { lastUpdateFailure, recordUpdateFailure, updateFailureHistory, registryMissingPackage } from "../lib/update-diagnostics.mjs";
 
 async function until(predicate, timeout = 10000) {
  const deadline = Date.now() + timeout;
@@ -20,6 +20,15 @@ async function until(predicate, timeout = 10000) {
 }
 function fixture(t, mode) { const f = makeFixture(mode); t.after(() => f.cleanup()); return f; }
 function installed(f) { return JSON.parse(fs.readFileSync(path.join(f.installRoot, "package.json"), "utf8")).version; }
+
+test("registryMissingPackage treats npm E404 and ETARGET registry gaps as mirror failures", () => {
+ const hit = registryMissingPackage("npm error code E404\nnpm error 404 Not Found - GET https://cdn.example/packages/%40deepseek-ai/dsh-client-ui-responsive/0.2.3-alpha.3/dsh-client-ui-responsive-0.2.3-alpha.3.tgz");
+ assert.equal(hit.url, "https://cdn.example/packages/%40deepseek-ai/dsh-client-ui-responsive/0.2.3-alpha.3/dsh-client-ui-responsive-0.2.3-alpha.3.tgz");
+ assert.equal(hit.kind, "missing-package");
+ assert.equal(registryMissingPackage("npm error code ETARGET\nnpm error notarget No matching version found for @deepseek-ai/dsh-client-ui-responsive@0.2.3-alpha.3.").kind, "missing-version");
+ assert.equal(registryMissingPackage("npm error code ETIMEDOUT"), null);
+ assert.equal(registryMissingPackage("npm error code E404"), null);
+});
 
 test("custom prefix and bin.dsh follow the running host", t => {
  const f = fixture(t);
@@ -91,6 +100,42 @@ test("isolated missing-export failure records the actual dependency and leaves t
  const jobDir = path.join(f.config.directory, "jobs", job.id);
  await until(() => !fs.existsSync(path.join(f.config.directory, "update.lock")));
  assert.equal(readJson(path.join(jobDir, "failure.json")).issue, "module-export");
+});
+
+test("mirror missing a target dependency falls back to the official registry", async t => {
+ const f = fixture(t, "mirror-404");
+ const result = await runUpdateTransaction({ ...f.config, preflight: true });
+ assert.equal(result.ok, true, result.out);
+ assert.equal(installed(f), "1.2.4");
+ assert.deepEqual(result.registryFallback, { from: f.config.registry, to: "https://registry.npmjs.org" });
+ const calls = fs.readFileSync(f.calls, "utf8").trim().split("\n").map(JSON.parse);
+ const preflight = calls.filter(call => call.prefix !== f.prefix);
+ assert.equal(preflight.length, 2, "mirror attempt plus official retry");
+ assert.equal(preflight[0].registry, f.config.registry);
+ assert.equal(preflight[1].registry, "https://registry.npmjs.org");
+ assert.equal(calls.at(-1).registry, "https://registry.npmjs.org", "live install stays on the registry that passed preflight");
+ const fallbackCheck = result.checks.find(check => check.phase === "preflight-registry-fallback");
+ assert(fallbackCheck && fallbackCheck.ok === true);
+});
+
+test("mirror missing a target version (ETARGET) also falls back to the official registry", async t => {
+ const f = fixture(t, "mirror-etarget");
+ const result = await runUpdateTransaction({ ...f.config, preflight: true });
+ assert.equal(result.ok, true, result.out);
+ assert.equal(result.registryFallback.to, "https://registry.npmjs.org");
+ const checks = fs.readFileSync(f.calls, "utf8").trim().split("\n").map(JSON.parse);
+ assert.equal(checks[0].registry, f.config.registry);
+ assert.equal(checks[1].registry, "https://registry.npmjs.org");
+});
+
+test("an ordinary npm failure does not switch the update source", async t => {
+ const f = fixture(t, "fail");
+ const result = await runUpdateTransaction({ ...f.config, preflight: true });
+ assert.equal(result.ok, false);
+ assert.equal(result.registryFallback, undefined);
+ const calls = fs.readFileSync(f.calls, "utf8").trim().split("\n").map(JSON.parse);
+ assert.equal(calls.length, 1);
+ assert.equal(calls[0].registry, f.config.registry);
 });
 
 test("Web preflight completes the local login redirect before allowing a live update", async t => {

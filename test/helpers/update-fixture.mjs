@@ -24,6 +24,17 @@ export function makeFixture(mode = "success") {
  fs.appendFileSync(config.calls,JSON.stringify({args, registry:process.env.npm_config_registry,prefix:process.env.npm_config_prefix,custom:process.env.DSH_FIXTURE_ENV})+'\\n');
  fs.writeFileSync(path.join(config.base,'started'),'yes');
  if(config.delay) await new Promise(r=>setTimeout(r,config.delay));
+ if((config.mode==='mirror-404'||config.mode==='mirror-etarget') && process.env.npm_config_registry!=='https://registry.npmjs.org') {
+  if(config.mode==='mirror-etarget') {
+   console.error('npm error code ETARGET');
+   console.error('npm error notarget No matching version found for @deepseek-ai/dsh-client-ui-responsive@0.2.3-alpha.3.');
+  } else {
+   console.error('npm error code E404');
+   console.error('npm error 404 Not Found - GET https://mirror.fixture.invalid/packages/%40deepseek-ai/dsh-client-ui-responsive/0.2.3-alpha.3/dsh-client-ui-responsive-0.2.3-alpha.3.tgz');
+   console.error("npm error 404  The requested resource '@deepseek-ai/dsh-client-ui-responsive@https://mirror.fixture.invalid/@deepseek-ai/dsh-client-ui-responsive/-/dsh-client-ui-responsive-0.2.3-alpha.3.tgz' could not be found or you do not have permission to access it.");
+  }
+  process.exit(1);
+ }
  const spec=args.at(-1); const target=spec.slice(spec.lastIndexOf('@')+1);
  const chosenPrefix=args[args.indexOf('--prefix')+1];
  const root=path.join(chosenPrefix, path.relative(config.prefix, config.installRoot));
