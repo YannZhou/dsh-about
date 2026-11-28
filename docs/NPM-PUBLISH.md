@@ -73,6 +73,10 @@ npm publish ./dist/dsh-about
   宿主半体不用改：`pluginSelfManifest()` 读运行中那份 `package.json`，
   `detectPluginInstall()` / `update-recovery` 本来就同时认两种依赖键。
 - CI（`.github/workflows/publish-npm.yml`）在推 tag 后会自动发裸名变体，已发布则跳过。
+
+- **只补发裸名包**（tag 已存在、当时没有这一步）：Actions →「发布到 npm」→ Run workflow，
+  `tag` 填 `v<版本>`，`checkout_ref` 填 `main` —— 工作流会用当前分支的脚本取出该 tag 版本，
+  scoped 包已发布会被跳过，只补发裸名包。
 - **token 权限**：`NPM_TOKEN` 必须能写裸名 `dsh-about`，只限定 `@yannzhou/dsh-about`
   的 granular token 会在这一步 403。改成「All packages」范围或给该 token 追加裸名。
 - 两个名字**不要同时装**（同一插件会出现两条「关于」行）：装了哪个，它的自更新就跟着哪个名字走。

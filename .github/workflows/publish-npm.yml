@@ -19,6 +19,12 @@ on:
         description: "要发布的 tag（如 v1.7.0）"
         required: true
         type: string
+      # 补发场景：tag 已存在（那次发布早于某个发布步骤），但要用**当前分支**的脚本重跑。
+      # 留空 = 取 tag 指向的提交（正常补发 tag）。
+      checkout_ref:
+        description: "（可选）要取出的分支/提交；留空则用 tag 本身，例如补发裸名包时填 main"
+        required: false
+        type: string
 
 permissions:
   contents: write # 建 GitHub Release 需要
@@ -34,7 +40,7 @@ jobs:
       - name: 取出被发布的提交
         uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.checkout_ref || inputs.tag || github.ref }}
 
       - name: 准备 Node 与 npm 源
         uses: actions/setup-node@v5
