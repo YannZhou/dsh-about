@@ -5,9 +5,11 @@ name: 发布到 npm
 #
 # 需要仓库 Secret：NPM_TOKEN
 #   npm 网页 → Access Tokens → Generate New Token → Granular Access Token
-#   权限：Read and write；勾选 Bypass 2FA；建议限定包 @yannzhou/dsh-about
+#   权限：Read and write；勾选 Bypass 2FA；包权限必须覆盖 dsh-about。
+#   若当前 npm 的 granular token 无法选中未 scoped 的包，改用 All packages
+#   范围，或改用 npm Trusted Publishing（按仓库/工作流绑定，无需长期 token）。
 #
-# 手工补发：Actions → 发布到 npm → Run workflow，填要发布的 tag（如 v1.7.0）。
+# 手工补发：Actions → 发布到 npm → Run workflow，填要发布的 tag（如 v2.0.0）。
 
 on:
   push:
@@ -16,14 +18,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的 tag（如 v1.7.0）"
+        description: "要发布的 tag（如 v2.0.0）"
         required: true
-        type: string
-      # 补发场景：tag 已存在（那次发布早于某个发布步骤），但要用**当前分支**的脚本重跑。
-      # 留空 = 取 tag 指向的提交（正常补发 tag）。
-      checkout_ref:
-        description: "（可选）要取出的分支/提交；留空则用 tag 本身，例如补发裸名包时填 main"
-        required: false
         type: string
 
 permissions:
@@ -40,7 +36,7 @@ jobs:
       - name: 取出被发布的提交
         uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.checkout_ref || inputs.tag || github.ref }}
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: 准备 Node 与 npm 源
         uses: actions/setup-node@v5
@@ -68,6 +64,21 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      # 包名、patch entry name、客户端注册键必须一致，否则 dsh-client-modules 会静默丢弃客户端半体。
+      - name: 校验包名与客户端注册键
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const fs = require('node:fs')
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+          if (pkg.name !== 'dsh-about') throw new Error(`package.json name must be dsh-about, got ${pkg.name}`)
+          const patch = fs.readFileSync('cordis.patch.yml', 'utf8')
+          if (!patch.includes("name: 'dsh-about'")) throw new Error('cordis.patch.yml must insert dsh-about')
+          const client = fs.readFileSync('lib/client.js', 'utf8')
+          if (!client.includes('id: "dsh-about"')) throw new Error('lib/client.js module id must be dsh-about')
+          if (!client.includes('const PLUGIN_PKG = "dsh-about"')) throw new Error('lib/client.js PLUGIN_PKG must be dsh-about')
+          EOF
+
       - name: 语法自检
         run: npm run check
 
@@ -81,7 +92,7 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          if npm view "@yannzhou/dsh-about@${{ steps.ver.outputs.version }}" version >/dev/null 2>&1; then
+          if npm view "dsh-about@${{ steps.ver.outputs.version }}" version >/dev/null 2>&1; then
             echo "already=true" >> "$GITHUB_OUTPUT"
             echo "::notice::npm 上已有 ${{ steps.ver.outputs.version }}，跳过发布"
           else
@@ -105,7 +116,7 @@ jobs:
           set -euo pipefail
           V="${{ steps.ver.outputs.version }}"
           for i in $(seq 1 20); do
-            if GOT="$(npm view "@yannzhou/dsh-about@$V" version 2>/dev/null)"; then
+            if GOT="$(npm view "dsh-about@$V" version 2>/dev/null)"; then
               echo "第 $i 次查询：npm 上已可见 $GOT"
               exit 0
             fi
@@ -114,28 +125,6 @@ jobs:
           done
           echo "::error::发布后约 10 分钟 npm 上仍查不到 $V，请人工核对 npm 账号是否有未完成的发布"
           exit 1
-
-      # 裸名变体：官方「添加插件」输入框按 npm 包名解析，`dsh-about` 这个名字必须
-      # 真有一份可发布的包，用户输入裸名才装得上。变体由 scripts/build-unscoped.mjs
-      # 从本仓库生成（只改 name / patch entry name / 客户端模块 id），与 scoped 包同版本。
-      # 幂等：该版本已在 npm 上就跳过。
-      - name: 生成裸名变体
-        id: bare
-        run: |
-          set -euo pipefail
-          npm run build:unscoped
-          node -e "const p=require('./dist/dsh-about/package.json'); if(p.name!=='dsh-about'){console.error('变体包名不对:',p.name);process.exit(1)}; if(p.version!=='${{ steps.ver.outputs.version }}'){console.error('变体版本不对:',p.version);process.exit(1)}"
-          echo "bare=false" >> "$GITHUB_OUTPUT"
-          if npm view "dsh-about@${{ steps.ver.outputs.version }}" version >/dev/null 2>&1; then
-            echo "bare=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::npm 上已有 dsh-about@${{ steps.ver.outputs.version }}，跳过裸名发布"
-          fi
-
-      - name: 发布裸名变体
-        if: steps.bare.outputs.bare == 'false'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish ./dist/dsh-about --registry=https://registry.npmjs.org
 
       # Release 正文格式照 RELEASE.md：标题 = 纯版本号，正文 = 一行链接。
       # 用 always()：回读那步即使超时，只要包已经推上去了，Release 也该建出来。

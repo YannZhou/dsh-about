@@ -19,7 +19,7 @@ const targets = [
 
 let cleaned = 0;
 // ── 残留的包实体目录：pnpm remove 之后插件实体可能残留在三类位置 ──
-//   1) <profile>/node_modules/@yannzhou/dsh-about（scoped：新安装）或 node_modules/dsh-about（旧裸名）
+//   1) <profile>/node_modules/dsh-about（当前裸名）或 node_modules/@yannzhou/dsh-about（旧 scoped）
 //   2) <profile>/.dsh-module-fallback/node_modules/<name>（该 profile 的模块回退镜像）
 //   3) $DSH_HOME/profiles/node_modules/<name>（跨 profile 共享的模块回退镜像；
 //      只随 dsh-install 依赖闭包自动维护，本包不在闭包内故从不会被自动清理）
@@ -27,9 +27,9 @@ let cleaned = 0;
 // 本包（dependencies/devDependencies 与 dsh.profile.bundles 均无）时才删除。
 // 本钩子由 `dsh plugin remove`（pnpm remove）触发，此时 bundles 已对账，判断才准确。
 //
-// 包名双形态：scoped @yannzhou/dsh-about（当前发布名）与旧裸名 dsh-about（改名前的遗留
-// 安装）。清理时两种形态的实体目录都要考虑，判断「是否仍在声明」必须命中两者。
-const PACKAGE_NAMES = ["@yannzhou/dsh-about", "dsh-about"];
+// 包名双形态：当前裸名 dsh-about 与旧 scoped @yannzhou/dsh-about。清理时两种形态的
+// 实体目录都要考虑，判断「是否仍在声明」必须命中两者。
+const PACKAGE_NAMES = ["dsh-about", "@yannzhou/dsh-about"];
 function manifestDeclares(manifest) {
 	try {
 		const text = readFileSync(manifest, "utf8");

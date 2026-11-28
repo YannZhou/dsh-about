@@ -55,9 +55,7 @@ DeepSeek Harness 设置中心「关于」分区插件：查看版本、检查更
 > 想自己动手的话，下面二选一：
 
 ```sh
-# 方式一：npm（官方「添加插件」里直接输入包名也行）
-dsh plugin --profile web add @yannzhou/dsh-about
-# 同一个包的裸名变体，方便直接敲短名（见 docs/NPM-PUBLISH.md）
+# 方式一：npm（官方「添加插件」里直接输入包名 dsh-about 即可）
 dsh plugin --profile web add dsh-about
 
 # 方式二：GitHub 安装
@@ -66,13 +64,17 @@ dsh plugin --profile web add "git+https://github.com/YannZhou/dsh-about.git"
 
 装完刷新 `dsh web`（默认 http://127.0.0.1:3080），打开 **设置 → 关于** 就能看到。
 
+> 也可以在 DSH 官方 **Plugins → Add plugin** 输入框直接输入 `dsh-about` 从 npm 安装本包。
+
 ## 卸载
 
 ```sh
-dsh plugin --profile web remove @yannzhou/dsh-about
+dsh plugin --profile web remove dsh-about
 ```
 
-> 改名前的旧安装请用裸名卸载：`dsh plugin --profile web remove dsh-about`。
+> **旧 scoped 安装迁移**：如果之前装的是 `@yannzhou/dsh-about`，请先
+> `dsh plugin --profile web remove @yannzhou/dsh-about`，再按上面的 npm 方式安装 `dsh-about`；
+> 运行期数据（`$DSH_HOME/dsh-about/`）会保留。
 > 无人使用且没有更新/恢复/看护任务时，运行期数据由卸载钩子清理；其他 profile 使用中的共享数据会保留。`link:`/本地路径/tarball 安装不触发钩子时补跑兜底脚本：POSIX 用 `bash scripts/uninstall.sh`，Windows 用 `node scripts/uninstall.mjs`（两者清理目标与安全判断一致，详见 [docs/INSTALL.md](./docs/INSTALL.md)「卸载」）。
 
 ## 更多文档

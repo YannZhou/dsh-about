@@ -63,6 +63,8 @@ dsh plugin --profile web add "$PLUGIN_DIR"
 - `dsh plugin --profile web add <dir>` 会在 web profile 目录里转发给 pnpm 安装，
   把本包作为依赖写入，**并因为包内声明了 `dsh.bundle.patch` 自动追加到
   `dsh.profile.bundles`**——不需要也不应该手动改任何 yaml。
+- 如果用户要求在 DSH 官方「添加插件」里安装，直接输入 `dsh-about` 即可；不要输入旧 scoped 包名
+  `@yannzhou/dsh-about`。
 - 若 web profile 首次使用，它会用 `@deepseek-ai/dsh-base` 自动初始化，属正常现象。
 - 若输出要求网络下载依赖，保持网络可用；安装过程应无交互（如有交互，选默认项）。
 
@@ -75,12 +77,12 @@ dsh --profile web --dump-config | grep -A1 "dsh-about"
 期望输出（来源注释行 + patch 层均已应用）：
 
 ```
-# == @yannzhou/dsh-about     ← 依赖名注释（git / link 源码安装一致）
-- id: dsh-about              ← patch 层 id（插件 cordis 标识）
-  name: '@yannzhou/dsh-about' ← patch 层 name（= 包名，供新版 dsh client-modules 按包名注册）
+# == dsh-about                ← 依赖名注释（git / link / npm 安装一致）
+- id: dsh-about               ← patch 层 id（插件 cordis 标识）
+  name: 'dsh-about'           ← patch 层 name（= 包名，供新版 dsh client-modules 按包名注册）
 ```
 
-> 注意：`name` 必须是 **scoped 包名 `@yannzhou/dsh-about`**，而不是裸名 `dsh-about`。
+> 注意：`name` 必须是 **包名 `dsh-about`**，不是旧的 scoped 名 `@yannzhou/dsh-about`。
 > 新版 dsh（0.1.2+）的客户端模块系统按「包自身 name」给插件建图，`cordis.patch.yml` 的
 > `name` 与 `lib/client.js` 的 `window.__ModuleLoader__.load({id})` 都须与之保持一致。
 
@@ -109,15 +111,15 @@ node -e "const p=require('$PLUGIN_DIR/package.json'); console.log(p.dsh.client.p
 ## 6. 卸载（供回滚参考）/ Uninstall
 
 `remove` 按 package.json `dependencies` 依赖名匹配。本包 `name` 为
-`@yannzhou/dsh-about`，无论源码 / GitHub 哪种来源安装后依赖名都一致：
+`dsh-about`，无论源码 / GitHub / npm 哪种来源安装后依赖名都一致：
 
 ```sh
-dsh plugin --profile web remove @yannzhou/dsh-about
+dsh plugin --profile web remove dsh-about
 ```
 
-> 兼容旧实例：若目标 profile 里的 dsh-about 是改名前的裸名版本遗留，
-> 依赖名为 `dsh-about`，对该实例改用
-> `dsh plugin --profile web remove dsh-about`。
+> 旧 scoped 安装兼容：若目标 profile 是 1.5.0–1.9.0 期间安装的，依赖名为
+> `@yannzhou/dsh-about`，对该实例改用
+> `dsh plugin --profile web remove @yannzhou/dsh-about`。
 
 移除后配置树不再含对应 dsh-about 行；浏览器刷新后「关于」分区消失。
 

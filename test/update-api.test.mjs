@@ -84,7 +84,7 @@ test("plugin update records its original profile before the installer starts",as
  const profile=path.join(path.dirname(DATA_DIR),"profiles","web");
  const capture=path.join(fixture.base,"captured-state.json");
  try {
-  fs.mkdirSync(profile,{recursive:true});fs.writeFileSync(path.join(profile,"package.json"),JSON.stringify({dependencies:{"@yannzhou/dsh-about":"1.8.2"}}));
+  fs.mkdirSync(profile,{recursive:true});fs.writeFileSync(path.join(profile,"package.json"),JSON.stringify({dependencies:{"dsh-about":"1.8.2"}}));
   const entry=path.join(fixture.installRoot,"bin","dsh.mjs");
   fs.writeFileSync(entry,`import fs from 'node:fs';fs.copyFileSync(${JSON.stringify(stateFile)},${JSON.stringify(capture)});process.exitCode=1;`);
   process.argv[1]=entry;
@@ -92,7 +92,7 @@ test("plugin update records its original profile before the installer starts",as
   const response=await request(host.port,"/dsh-about/plugin-update",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({version:"9.0.0"})});
   assert.equal(response.status,200,response.body);assert.equal(response.json.ok,false);
   const state=JSON.parse(fs.readFileSync(capture,"utf8"));
-  assert.deepEqual(state.plugin,{profile:"web",key:"@yannzhou/dsh-about",name:"@yannzhou/dsh-about"});
+  assert.deepEqual(state.plugin,{profile:"web",key:"dsh-about",name:"dsh-about"});
   assert(state.installer.pid>0);assert(!fs.existsSync(path.join(DATA_DIR,"update.lock")));
  } finally {process.argv[1]=argv;stub.restore();fs.rmSync(profile,{recursive:true,force:true});fixture.cleanup();}
 });

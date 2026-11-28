@@ -95,20 +95,22 @@ Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超�
 
 - `v1.8.2` 保留现有三平台实现；下一版本起停止 Windows/macOS 支持。浏览器半体根据宿主 `/describe.platform`（不是浏览器系统）显示一次迁移提示，Linux 不显示。固定 `localStorage` 标记按浏览器/站点记忆，禁用存储时退回模块内记忆；支持按钮、Esc 和遮罩关闭，并管理键盘焦点。
 - dsh CLI：0.x 全线支持（`dsh plugin add/remove` + `cordis.patch.yml` insert 层）。
-- 客户端图机制分界：dsh **0.1.2 起**按「包自身 name」给插件建客户端启动图，之前的版本接受裸名。本插件 1.6.0 起按新机制对齐（见下）。
+- 客户端图机制分界：dsh **0.1.2 起**按「包自身 name」给插件建客户端启动图，之前的版本接受裸名。本插件从 2.0.0 起把包名统一为裸名 `dsh-about`。
 
 ## 包名约定（重要）
 
-本包对外用 **scoped 包名 `@yannzhou/dsh-about`**（npm 发布名 / profile 依赖名 / 客户端模块注册键），对内用 **裸名 `dsh-about`** 作为插件身份（cordis id / 路由前缀 / 设置分区 id）。
+从 2.0.0 起，本包统一使用裸名 **`dsh-about`**：npm 发布名、profile 依赖名、patch 层 entry `name`、客户端模块注册键和插件身份全部相同。
 
 各位置的取值必须严格一致：
 
 | 位置 | 取值 |
 |---|---|
-| `package.json` `name` | `@yannzhou/dsh-about` |
-| `cordis.patch.yml` insert 的 `name` | `@yannzhou/dsh-about` |
-| `lib/client.js` `load({ id })` | `@yannzhou/dsh-about` |
-| `lib/index.js` `export const name`、路由前缀、设置分区 id | `dsh-about`（不变） |
-| `cordis.patch.yml` insert 的 `id` | `dsh-about`（不变） |
+| `package.json` `name` | `dsh-about` |
+| `cordis.patch.yml` insert 的 `name` | `dsh-about` |
+| `lib/client.js` `load({ id })` 与 `PLUGIN_PKG` | `dsh-about` |
+| `lib/index.js` `export const name`、路由前缀、设置分区 id | `dsh-about` |
+| `cordis.patch.yml` insert 的 `id` | `dsh-about` |
 
 > **为什么必须这样**：dsh 0.1.2+ 的 `@deepseek-ai/dsh-client-modules` 把插件纳入客户端启动图时，会严格比对「loader 条目名」与「包自身 name」，不一致就丢弃。若只改宿主侧不改客户端注册键，表现为 `/dsh-about/*` 路由正常但「关于」分区静默不渲染、无任何报错。
+>
+> `@yannzhou/dsh-about` 是 1.5.0–1.9.0 的历史 scoped 发布名，2.0.0 起不再更新；旧安装迁移见 `docs/INSTALL.md`。

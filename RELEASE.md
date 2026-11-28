@@ -1,7 +1,7 @@
 # 发布流程（dsh-about）
 
 本仓库是 DeepSeek Harness 的「关于」分区插件，走 **npm 公开发布 + GitHub 标签/Release** 两条线：
-用户既能 `dsh plugin add @yannzhou/dsh-about` 装，也能从插件市场装。
+用户可以在官方 **Plugins → Add plugin** 输入 `dsh-about` 安装，也能从插件市场装。
 
 ## 硬规矩（最重要）
 
@@ -28,7 +28,7 @@
 
 `git push origin main` 之后推标签 `v<版本>`，`.github/workflows/publish-npm.yml` 会自动：
 
-1. 校验 `tag == package.json.version`、`docs/versions/v<版本>.md` 存在、三个 JS `node --check` 通过（任一不过就红叉，不会发错版本）；
+1. 校验 `tag == package.json.version`、`docs/versions/v<版本>.md` 存在、包名/patch/客户端注册键一致、`npm run check` 通过（任一不过就红叉，不会发错版本）；
 2. 该版本已在 npm 上则跳过发布（重复推 tag / 手工补跑都不报错）；
 3. `npm publish --registry=https://registry.npmjs.org`，然后回读 npm 确认版本真的在；
 4. 建 GitHub Release：标题 = 纯版本号，正文 = 一行版本文档链接。
@@ -36,8 +36,9 @@
 因此**不需要再手工跑 `npm publish` / `gh release create`**。补发或重跑：Actions → 「发布到 npm」→ Run workflow，填 tag。
 
 **一次性配置**（换 token 时重做）：仓库 Settings → Secrets and variables → Actions → New repository secret，
-名字 `NPM_TOKEN`，值是 npm 网页生成的 **Granular Access Token**（Read and write、勾 Bypass 2FA、限定
-`@yannzhou/dsh-about`）。也可以在本地跑 `gh secret set NPM_TOKEN`（交互式粘贴，不进聊天记录）。
+名字 `NPM_TOKEN`，值是 npm 网页生成的 **Granular Access Token**（Read and write、勾 Bypass 2FA、包权限
+覆盖 `dsh-about`；若 granular token 无法选中未 scoped 包，改用 All packages 或 npm Trusted Publishing）。
+也可以在本地跑 `gh secret set NPM_TOKEN`（交互式粘贴，不进聊天记录）。
 没配这个 secret 时 CI 会在发布步骤失败，本地手工 `npm publish` 仍可作为兜底。
 
 ## Release 文案（严格照抄这个格式）
@@ -63,15 +64,15 @@
 
   ```sh
   DSH_HOME=/tmp/x/dsh node ~/.npm-global/lib/node_modules/@deepseek-ai/dsh/lib/bin.js \
-    plugin --profile web2 add @yannzhou/dsh-about@<版本>
+    plugin --profile web2 add dsh-about@<版本>
   ```
 
 - 推 tag 前确认 CI 的前置条件都满足（CI 会再校验一遍）：`package.json.version` == 标签、`docs/versions/v<版本>.md` 已写。
 - 需要手工兜底时才本地发（CI 挂了 / 没配 secret）：`npm publish --registry=https://registry.npmjs.org`
   （需 npm 网页生成的 granular token 并勾选 bypass 2FA；`npm whoami` 先确认登录态）。
-- 发布后回读：`npm view @yannzhou/dsh-about version` / `npm view <pkg> time`、`npm pack` 核对 tarball
-  文件清单（scoped 包必须 `publishConfig.access=public`）、`gh release view v<版本>` 正文与资产、
-  `git ls-remote origin refs/heads/main refs/tags/v<版本>` 与本地一致；用 CI 发布时看 Actions 那个 run 是否绿。
+- 发布后回读：`npm view dsh-about version` / `npm view dsh-about time`、`npm pack --dry-run` 核对 tarball
+  文件清单、`gh release view v<版本>` 正文与资产、`git ls-remote origin refs/heads/main refs/tags/v<版本>`
+  与本地一致；用 CI 发布时看 Actions 那个 run 是否绿。
 
 ## 打包 / 归档：用 `git archive`，不要用 zip 压目录
 
@@ -97,12 +98,9 @@ git archive --format=tar.gz -o dsh-about-<版本>.tar.gz HEAD
 
 - **npm 发布后 registry 可见有数分钟延迟**：`npm publish` 输出 `Your package is being processed`。所以 CI 里「发布到 npm」成功后紧接着查可能 404，workflow 会轮询最多 10 分钟；这一步超时/红叉**不代表没发成功**，去 npm 包页面核对真实状态，别急着重发（重发同版本必被 npm 拒绝）。
 - **发布后 24 小时内 pnpm 默认安装会回退到旧版**（`minimumReleaseAge` 门禁，静默不报错）：
-  验证/自更新请显式指定版本号 `dsh plugin add @yannzhou/dsh-about@<版本>`。
-- **两层名字别混淆**：对外包名 `@yannzhou/dsh-about`（npm / 依赖清单 / patch 层 name / 客户端注册键）
-  与对内插件 id `dsh-about`（cordis id / 路由前缀 / 分区 id）各司其职。
+  验证/自更新请显式指定版本号 `dsh plugin add dsh-about@<版本>`。
+- **包名统一**：从 2.0.0 起 `package.json` 的 `name`、`cordis.patch.yml` 的 entry `name`、
+  `lib/client.js` 的 `load({ id })` 与 `PLUGIN_PKG` 全部为 `dsh-about`；发布前核对这几处一致。
+  旧 scoped 包 `@yannzhou/dsh-about` 从 2.0.0 起停止更新，发布后请执行
+  `npm deprecate '@yannzhou/dsh-about@*' '已迁移到 dsh-about，请执行 dsh plugin add dsh-about'`。
 - 本插件**故意不声明任何 `@deepseek-ai/*` peer 依赖**：它是管更新的插件，必须在任何 dsh 版本下都能加载。
-
-## 裸名变体
-
-每次发布会同时发一份裸名 `dsh-about`（同一份代码，只改包名/entry name/客户端模块 id），
-生成方式见 `docs/NPM-PUBLISH.md`。`NPM_TOKEN` 必须能写这个裸名。

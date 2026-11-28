@@ -50,15 +50,17 @@
 # 方式一：GitHub 安装（推荐，一条命令，随仓库更新可 re-add 升级）
 dsh plugin --profile web add "git+https://github.com/YannZhou/dsh-about.git"
 
-# 方式二：npm 安装（包已发布到 npm，scoped 包名 @yannzhou/dsh-about）
-dsh plugin --profile web add @yannzhou/dsh-about
+# 方式二：npm 安装（包已发布到 npm，包名 dsh-about）
+dsh plugin --profile web add dsh-about
 ```
 
-两种方式等价：装好后依赖名都是 `@yannzhou/dsh-about`。
+两种方式等价：装好后依赖名都是 `dsh-about`。
+
+> 也可以直接在 DSH 官方 **Plugins → Add plugin** 输入框输入 `dsh-about`，从 npm 安装本包。
 
 > ⚠️ **发布后 24 小时内装 npm 源可能拿到旧版**：pnpm 有 minimumReleaseAge 门禁，新版本发布不足一天时默认安装会静默回退到上一个版本（不报错）。刚发布完想立刻装新版，请显式指定版本：
 > ```sh
-> dsh plugin --profile web add @yannzhou/dsh-about@1.6.1
+> dsh plugin --profile web add dsh-about@<版本>
 > ```
 
 开发调试可以改用本地源码：clone 后在**包目录这一级**执行 `add`（指向 `dsh-about/`，不要指向父目录）：
@@ -81,28 +83,27 @@ dsh --profile web --dump-config | grep -A1 "dsh-about"
 应看到：
 
 ```
-# == @yannzhou/dsh-about      ← 依赖名（来源注释行）
-- id: dsh-about                ← 插件 cordis id
-  name: '@yannzhou/dsh-about'  ← patch 层 name（= 包名）
+# == dsh-about                  ← 依赖名（来源注释行）
+- id: dsh-about                 ← 插件 cordis id
+  name: 'dsh-about'             ← patch 层 name（= 包名）
 ```
 
 浏览器侧：设置 → 关于出现 DeepSeek 图标与版本行；点「检查更新」能返回版本对比结果。
 
-> **两层名字，别混淆**：
-> - **包名**（对外，npm / 依赖清单 / patch 层 name / 客户端注册键）：`@yannzhou/dsh-about`
-> - **插件 id**（对内，cordis id / 路由前缀 / 设置分区 id）：`dsh-about`
->
-> patch 层的 `name` 和 `lib/client.js` 的 `load({ id })` 必须等于包名 `@yannzhou/dsh-about`。新版 dsh（0.1.2+）按包名建客户端图，写裸名会导致「关于」分区静默不渲染（路由正常、无报错）。
+> **包名统一**：从 2.0.0 起，npm 包名、profile 依赖名、patch 层 `name`、`lib/client.js` 的
+> `load({ id })` 与插件 id 全部是 `dsh-about`。新版 dsh（0.1.2+）按包名建客户端图，这几处必须一致，
+> 否则「关于」分区会静默不渲染（路由正常、无报错）。
 
 ## 卸载
 
 ```sh
-dsh plugin --profile web remove @yannzhou/dsh-about
+dsh plugin --profile web remove dsh-about
 ```
 
-卸载命令必须与依赖名一致（`remove` 原样转给 pnpm，按 `dependencies` 里的名字删）。无论 GitHub 还是 npm 安装，依赖名都是 `@yannzhou/dsh-about`。
+卸载命令必须与依赖名一致（`remove` 原样转给 pnpm，按 `dependencies` 里的名字删）。无论 GitHub 还是 npm 安装，依赖名都是 `dsh-about`。
 
-> 旧实例兼容：本包改名（裸名 → scoped）之前装的 profile，依赖名是裸名 `dsh-about`，请用 `dsh plugin --profile web remove dsh-about`。
+> **旧 scoped 安装迁移**：1.5.0–1.9.0 期间装过 `@yannzhou/dsh-about` 的 profile，依赖名是旧 scoped 名；请先
+> `dsh plugin --profile web remove @yannzhou/dsh-about`，再按上面的 npm 方式安装 `dsh-about`。
 
 卸载效果：
 
