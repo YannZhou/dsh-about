@@ -109,6 +109,28 @@ jobs:
           echo "::error::发布后约 10 分钟 npm 上仍查不到 $V，请人工核对 npm 账号是否有未完成的发布"
           exit 1
 
+      # 裸名变体：官方「添加插件」输入框按 npm 包名解析，`dsh-about` 这个名字必须
+      # 真有一份可发布的包，用户输入裸名才装得上。变体由 scripts/build-unscoped.mjs
+      # 从本仓库生成（只改 name / patch entry name / 客户端模块 id），与 scoped 包同版本。
+      # 幂等：该版本已在 npm 上就跳过。
+      - name: 生成裸名变体
+        id: bare
+        run: |
+          set -euo pipefail
+          npm run build:unscoped
+          node -e "const p=require('./dist/dsh-about/package.json'); if(p.name!=='dsh-about'){console.error('变体包名不对:',p.name);process.exit(1)}; if(p.version!=='${{ steps.ver.outputs.version }}'){console.error('变体版本不对:',p.version);process.exit(1)}"
+          echo "bare=false" >> "$GITHUB_OUTPUT"
+          if npm view "dsh-about@${{ steps.ver.outputs.version }}" version >/dev/null 2>&1; then
+            echo "bare=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::npm 上已有 dsh-about@${{ steps.ver.outputs.version }}，跳过裸名发布"
+          fi
+
+      - name: 发布裸名变体
+        if: steps.bare.outputs.bare == 'false'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish ./dist/dsh-about --registry=https://registry.npmjs.org
+
       # Release 正文格式照 RELEASE.md：标题 = 纯版本号，正文 = 一行链接。
       # 用 always()：回读那步即使超时，只要包已经推上去了，Release 也该建出来。
       - name: 建 GitHub Release（已存在则跳过）

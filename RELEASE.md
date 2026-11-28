@@ -101,3 +101,8 @@ git archive --format=tar.gz -o dsh-about-<版本>.tar.gz HEAD
 - **两层名字别混淆**：对外包名 `@yannzhou/dsh-about`（npm / 依赖清单 / patch 层 name / 客户端注册键）
   与对内插件 id `dsh-about`（cordis id / 路由前缀 / 分区 id）各司其职。
 - 本插件**故意不声明任何 `@deepseek-ai/*` peer 依赖**：它是管更新的插件，必须在任何 dsh 版本下都能加载。
+
+## 裸名变体
+
+每次发布会同时发一份裸名 `dsh-about`（同一份代码，只改包名/entry name/客户端模块 id），
+生成方式见 `docs/NPM-PUBLISH.md`。`NPM_TOKEN` 必须能写这个裸名。

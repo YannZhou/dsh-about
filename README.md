@@ -55,11 +55,13 @@ DeepSeek Harness 设置中心「关于」分区插件：查看版本、检查更
 > 想自己动手的话，下面二选一：
 
 ```sh
-# 方式一：GitHub 安装
-dsh plugin --profile web add "git+https://github.com/YannZhou/dsh-about.git"
-
-# 方式二：npm 安装（已发布到 npm）
+# 方式一：npm（官方「添加插件」里直接输入包名也行）
 dsh plugin --profile web add @yannzhou/dsh-about
+# 同一个包的裸名变体，方便直接敲短名（见 docs/NPM-PUBLISH.md）
+dsh plugin --profile web add dsh-about
+
+# 方式二：GitHub 安装
+dsh plugin --profile web add "git+https://github.com/YannZhou/dsh-about.git"
 ```
 
 装完刷新 `dsh web`（默认 http://127.0.0.1:3080），打开 **设置 → 关于** 就能看到。

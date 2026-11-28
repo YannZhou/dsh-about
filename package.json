@@ -63,6 +63,8 @@
   "scripts": {
     "test": "node scripts/test.mjs",
     "check": "node scripts/check.mjs",
-    "postuninstall": "node ./scripts/postuninstall.js"
+    "postuninstall": "node ./scripts/postuninstall.js",
+    "build:unscoped": "node scripts/build-unscoped.mjs",
+    "publish:unscoped": "npm publish ./dist/dsh-about"
   }
 }

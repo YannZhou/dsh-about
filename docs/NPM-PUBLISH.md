@@ -55,3 +55,27 @@ dsh plugin --profile web add @yannzhou/dsh-about   # 匿名安装应成功
 ## 随包发布的文档
 
 `package.json` 的 `files` 白名单包含 `README.md`、`AI-INSTALL.md`、`LICENSE`、`assets/`、`docs/`、`screenshots.json`（市场详情截图声明），随 npm 包一并分发。
+
+## 裸名变体 `dsh-about`（同一个包的第二个发布名）
+
+官方「添加插件」输入框按 **npm 包名**解析（文案：「插件的包名、GitHub 仓库地址或本地目录路径」）。
+本插件的主名是 scoped `@yannzhou/dsh-about`，用户直接输入 `dsh-about` 会 404 —— 除非 npm 上
+真的有一份叫 `dsh-about` 的包。npm 上这个裸名是空的，所以每次发布同时发一份**裸名变体**：
+
+```sh
+npm run build:unscoped      # 生成 dist/dsh-about/（不入库，见 .gitignore）
+npm publish ./dist/dsh-about
+```
+
+- 变体与 scoped 包**同一份代码、同一版本号**，只改三处与包名绑定的标识：
+  `package.json.name`、`cordis.patch.yml` 的 entry `name`、`lib/client.js` 的
+  `window.__ModuleLoader__.load({ id })` 与 `PLUGIN_PKG`（自更新用的包名）。
+  宿主半体不用改：`pluginSelfManifest()` 读运行中那份 `package.json`，
+  `detectPluginInstall()` / `update-recovery` 本来就同时认两种依赖键。
+- CI（`.github/workflows/publish-npm.yml`）在推 tag 后会自动发裸名变体，已发布则跳过。
+- **token 权限**：`NPM_TOKEN` 必须能写裸名 `dsh-about`，只限定 `@yannzhou/dsh-about`
+  的 granular token 会在这一步 403。改成「All packages」范围或给该 token 追加裸名。
+- 两个名字**不要同时装**（同一插件会出现两条「关于」行）：装了哪个，它的自更新就跟着哪个名字走。
+- 验证：`npm view dsh-about version`；隔离 `DSH_HOME` 里
+  `dsh plugin --profile web add dsh-about` → `--dump-config` 应出现
+  `- id: dsh-about` / `name: dsh-about`。
