@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import { rawCommandArgv, spawnRawDetached, tryOnceLock, lockGuardCommand, LOCK_GUARD_UNAVAILABLE } from "../bin/dsh-watchdog.mjs";
 
 const moduleUrl = new URL("../bin/dsh-watchdog.mjs", import.meta.url).href;
@@ -173,6 +174,27 @@ test("watchdog once still acquires the marker when the lock helper is absent fro
 		assert.equal(code, 0, stderr);
 		assert.equal(stdout.trim(), "ACQUIRED", "缺 flock 时看护必须仍能拿到标记，而不是静默退出");
 		assert.equal(fs.existsSync(lockFile), false, "child released the marker before exiting");
+	} finally {
+		fs.rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("entry detection resolves symlinked paths so the CLI still runs", { skip: process.platform === "win32" }, async () => {
+	const base = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-watchdog-entry-"));
+	try {
+		const link = path.join(base, "dsh-watchdog-linked.mjs");
+		fs.symlinkSync(fileURLToPath(new URL("../bin/dsh-watchdog.mjs", import.meta.url)), link);
+		// 用链接路径调用：argv[1] 与模块 realpath 不同（macOS /var → /private/var 即此形态）。
+		const child = spawn(process.execPath, [link, "check", "--port", "1"], { stdio: ["ignore", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.setEncoding("utf8");
+		child.stderr.setEncoding("utf8");
+		child.stdout.on("data", (chunk) => { stdout += chunk; });
+		child.stderr.on("data", (chunk) => { stderr += chunk; });
+		const [code] = await once(child, "close");
+		assert.equal(code, 1, stderr);
+		assert.match(stdout, /DOWN: port 1 not responding/, "symlinked entry must still execute main");
 	} finally {
 		fs.rmSync(base, { recursive: true, force: true });
 	}

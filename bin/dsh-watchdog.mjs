@@ -27,7 +27,7 @@
 // 任一阶段到上限都记日志退出，绝不静默长驻。
 import { connect } from "node:net";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, openSync, writeFileSync, rmSync, readFileSync, closeSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, openSync, writeFileSync, rmSync, readFileSync, closeSync, statSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
@@ -552,8 +552,22 @@ async function main() {
 	process.exit(2);
 }
 
-const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
-if (invokedPath === path.resolve(fileURLToPath(import.meta.url))) {
+/** 本文件是否作为入口被直接执行。
+ *  process.argv[1] 与 import.meta.url 可能是同一文件的不同写法：macOS 的
+ *  /var → /private/var（TMPDIR 默认就在 /var 下）、符号链接安装的 profile、
+ *  Windows 8.3 短路径。只比字符串会漏判，看护被 import 时就会静默不执行 main
+ *  （启动器等不到 ready 记录，更新后没人拉起服务）。 */
+function isEntryModule() {
+	if (!process.argv[1]) return false;
+	const canonical = (value) => {
+		try { return realpathSync(value); } catch { return path.resolve(value); }
+	};
+	const invoked = canonical(process.argv[1]);
+	const self = canonical(fileURLToPath(import.meta.url));
+	return process.platform === "win32" ? invoked.toLowerCase() === self.toLowerCase() : invoked === self;
+}
+
+if (isEntryModule()) {
 	main().catch((err) => {
 		log("error", `unhandled: ${err instanceof Error ? err.stack : String(err)}`);
 		process.exit(1);
