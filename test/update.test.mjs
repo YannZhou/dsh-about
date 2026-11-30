@@ -225,7 +225,9 @@ for (const mode of ["success", "fail"]) test(`worker survives host death and per
  await until(() => fs.existsSync(path.join(f.base, "started")) || parent.exitCode !== null);
  assert.equal(parent.exitCode, null, stderr);
  parent.kill("SIGKILL");
- await until(() => readUpdateStatus(f.config.directory).stage === (mode === "success" ? "installed" : "failed"));
+ // Windows 上 worker 在写终态前要等 armWatchdog（launchBackground 最长 15s），
+ // 慢速 CI 里 10s 默认值不够；放宽 Windows 的等待上限，其它平台保持原样。
+ await until(() => readUpdateStatus(f.config.directory).stage === (mode === "success" ? "installed" : "failed"), process.platform === "win32" ? 30000 : 10000);
  const state = readUpdateStatus(f.config.directory);
  assert.equal(state.inProgress, false); assert.equal(state.result.ok, mode === "success", JSON.stringify(state)); assert.equal(installed(f), mode === "success" ? "1.2.4" : "1.2.3");
  if (mode === "fail") assert.equal(state.result.rolledBack, true);

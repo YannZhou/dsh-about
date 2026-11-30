@@ -12,7 +12,13 @@ import { npmVersionTuple, npmSupportsAllowScripts, allowScriptsArgsFor } from ".
 import { busyFileHint, BUSY_FILE_RE } from "../lib/update-diagnostics.mjs";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-about-win-fix-"));
-test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+test.after(async () => {
+	// 刚退出的 node.exe 副本可能仍被 Windows 短暂占用（镜像句柄 / 杀软），带重试清理。
+	for (let attempt = 0; attempt < 8; attempt++) {
+		try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 }); return; }
+		catch { if (attempt === 7) return; await new Promise((resolve) => setTimeout(resolve, 150)); }
+	}
+});
 
 function fakePackage(root, { name = "@deepseek-ai/dsh", version = "1.2.3", bin = "lib/bin.js" } = {}) {
 	fs.mkdirSync(path.join(root, "lib"), { recursive: true });
@@ -67,10 +73,9 @@ test("cmd shim falls back to PowerShell for Unicode Node paths and preserves arg
 	const nodeDir = path.join(tmp, "节点目录");
 	fs.mkdirSync(nodeDir, { recursive: true });
 	const unicodeNode = path.join(nodeDir, "node-运行&.exe");
-	try { fs.linkSync(process.execPath, unicodeNode); } catch (error) {
-		if (error.code !== "EXDEV") throw error;
-		fs.copyFileSync(process.execPath, unicodeNode);
-	}
+	// 复制而不是硬链接：Windows 上硬链接与正在运行的 node.exe 共享同一文件对象，
+	// 测试清理时 unlink 会 EPERM（CI runner 的临时目录与 Node 安装同卷时必现）。
+	fs.copyFileSync(process.execPath, unicodeNode);
 	fs.writeFileSync(path.join(pkg, "lib", "probe.mjs"), [
 		"import fs from 'node:fs';",
 		"fs.writeFileSync(process.env.DSH_SHIM_PROBE, JSON.stringify({ argv: process.argv.slice(2), node: process.execPath }));",

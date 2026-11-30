@@ -61,7 +61,14 @@ test("Windows Job Object runner preserves argv, cwd, environment, and stdout/std
 	assert.equal(result.ok, true, result.out);
 	assert.equal(result.stopped, true, result.out);
 	assert.equal(result.stderr, "fixture-stderr");
-	assert.deepEqual(JSON.parse(result.stdout), { cwd: directory, env: "environment-value", arg: unicodeArg });
+	const payload = JSON.parse(result.stdout);
+	// CI 的 runner 用户目录带 8.3 短名（RUNNER~1），子进程可能回报短路径；同一目录即可。
+	const canonical = (value) => {
+		try { return fs.realpathSync.native(value); } catch { return value; }
+	};
+	assert.equal(canonical(payload.cwd).toLowerCase(), canonical(directory).toLowerCase(), "cwd must be the requested directory");
+	assert.equal(payload.env, "environment-value");
+	assert.equal(payload.arg, unicodeArg);
 });
 
 test("Windows runCommand does not report a missing target as safely stopped", { skip }, async () => {
@@ -72,9 +79,11 @@ test("Windows runCommand does not report a missing target as safely stopped", { 
 });
 
 test("Windows command stdin is redirected to an inheritable NUL handle", { skip }, async () => {
-	const result = await runCommand(process.execPath, ["-e", "process.stdout.write(JSON.stringify(require('node:fs').readFileSync(0,'utf8')))"], { timeoutMs: 3000 });
+	// 用流语义判断而不是 fs.readFileSync(0)：NUL 句柄应立刻 EOF；Node 18 在 Windows
+	// 上读 NUL fd 会抛 TypeError，这里只验证「读得到 EOF 且不继承宿主 stdin」。
+	const result = await runCommand(process.execPath, ["-e", "process.stdin.on('data',()=>process.stdout.write('data'));process.stdin.on('end',()=>process.stdout.write('eof'));process.stdin.resume();"], { timeoutMs: 5000 });
 	assert.equal(result.ok, true, result.out);
-	assert.equal(result.stdout, "\"\"");
+	assert.equal(result.stdout, "eof");
 });
 
 test("Windows runCommand reports an unsuccessful child exit after confirming its Job is stopped", { skip }, async () => {
