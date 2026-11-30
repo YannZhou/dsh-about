@@ -86,7 +86,7 @@ Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超�
 
 启动器成功且看护确认初始化后，宿主才会退出。更新成功后，dsh web 的自动重启委托给包内的一次性看护 `dsh-watchdog once`：等宿主退出 → 等 3 秒 → 优先 `systemctl --user start dsh-web`，systemd 不可用才退回落 `dsh web --no-open` → 端口就绪后看护自动退出、零常驻。决策日志在 `$DSH_HOME/dsh-watchdog.log`。
 
-- `bin/dsh-watchdog.mjs`（Node 主体）：三平台首选，node 是 dsh 运行时必有依赖；一次性看护使用系统已有的进程锁原语（Windows 命名 Mutex、macOS `lockf`、Linux `flock`），不引入 npm 依赖。
+- `bin/dsh-watchdog.mjs`（Node 主体）：三平台首选，node 是 dsh 运行时必有依赖；一次性看护使用系统已有的进程锁原语（Windows 命名 Mutex、macOS `lockf`、Linux `flock`），不引入 npm 依赖。原语在这台机器上不存在时（如未装 util-linux 的精简 POSIX 环境）回退到旧的 PID 标记文件逻辑，看护仍能拉起服务，不会静默退出。
 - `bin/dsh-watchdog`（bash）：Linux 专用，覆盖「常驻 + systemd 用户服务」高级场景。
 - **Linux + systemd 的特殊性**：看护进程放进独立 transient 单元（独立 cgroup）。实测宿主退出时 systemd 会清空 dsh-web 服务 cgroup 内的全部子进程，普通 detached 派生必死；transient 单元不受影响。更新后"白屏无人拉起"的根因即此。
 - **macOS / Windows**：无 systemd，宿主 detached 派生 Node 看护。npm 优先由当前 Node 执行 npm CLI JS；Windows 在安装命令运行前将其加入 Job Object。命令退出或超时时，只有确认该作业中没有存活进程，才允许回滚；不能确认时保留快照。

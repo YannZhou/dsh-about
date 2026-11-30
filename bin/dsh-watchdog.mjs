@@ -324,20 +324,39 @@ function acquireKernelLock(lockPath, { platform = process.platform, spawnImpl = 
 			output += String(chunk);
 			if (/(?:^|\r?\n)LOCKED\r?\n/.test(output)) finish(() => { try { child.stdin?.end(); } catch {} });
 		});
-		child.once("error", () => finish(null));
+		// 只有「原语本身不存在」（spawn ENOENT，如精简 POSIX 系统没有 flock/lockf）
+		// 才是可回退的；其余错误/超时仍按「拿不到锁」保守处理。
+		child.once("error", (error) => finish(error?.code === "ENOENT" ? LOCK_GUARD_UNAVAILABLE : null));
 		child.once("close", () => finish(null));
 		timer = setTimeout(() => finish(null), timeoutMs);
 	});
 }
 
+/** 本机根本没有内核锁原语（flock/lockf 不在 PATH）时 acquireKernelLock 的返回值。
+ *  与「已有实例持锁」（null）必须区分：POSIX 上要回退旧的 PID 标记逻辑，不能因为
+ *  少一个系统命令就让看护直接退出、更新后无人拉起。 */
+export const LOCK_GUARD_UNAVAILABLE = Symbol("dsh-watchdog-lock-guard-unavailable");
+
 /** Acquire the kernel mutex before inspecting/reclaiming the legacy PID marker.
  * New watchdogs serialize stale cleanup; the marker remains compatible with
  * older once processes, which only check the existing LOCKFILE. */
 export async function tryOnceLock({ lockFile = LOCKFILE, maxRuntime = MAX_RUNTIME, pidValue = process.pid, platform = process.platform, acquireMutex = acquireKernelLock } = {}) {
-	const releaseMutex = await acquireMutex(`${lockFile}.guard`, { platform });
-	if (!releaseMutex) {
+	const guard = await acquireMutex(`${lockFile}.guard`, { platform });
+	let releaseMutex = null;
+	if (guard === LOCK_GUARD_UNAVAILABLE) {
+		// 精简 POSIX 环境（如未装 util-linux 的容器）没有 flock：回退到适配前的
+		// 「仅 PID 标记文件」互斥。少一层并发保护，但不影响看护拉起服务。
+		// Windows 保持严格语义——powershell 是系统自带、缺失必属异常，不猜测。
+		if (platform === "win32") {
+			log("warn", `[once] unable to acquire kernel lock guard: ${lockFile}.guard`);
+			return null;
+		}
+		log("warn", `[once] kernel lock primitive absent on this host; falling back to the legacy PID marker: ${lockFile}`);
+	} else if (!guard) {
 		log("warn", `[once] unable to acquire kernel lock guard: ${lockFile}.guard`);
 		return null;
+	} else {
+		releaseMutex = guard;
 	}
 	for (let attempt = 0; attempt < 2; attempt++) {
 		try {
@@ -349,7 +368,7 @@ export async function tryOnceLock({ lockFile = LOCKFILE, maxRuntime = MAX_RUNTIM
 				released = true;
 				try { closeSync(fd); } catch { /* 忽略 */ }
 				try { rmSync(lockFile, { force: true }); } catch { /* 忽略 */ }
-				try { releaseMutex(); } catch { /* Kernel drops it when helper exits. */ }
+				try { releaseMutex?.(); } catch { /* Kernel drops it when helper exits. */ }
 			};
 			process.once("exit", release);
 			return release;
@@ -369,7 +388,7 @@ export async function tryOnceLock({ lockFile = LOCKFILE, maxRuntime = MAX_RUNTIM
 			break;
 		}
 	}
-	releaseMutex();
+	releaseMutex?.();
 	return null;
 }
 
