@@ -40,6 +40,13 @@
 > 升级同样无需操心。卸载插件时这些条目会**保留**（它们保护的是 dsh 本体的
 > 手动升级）；确实要清掉时用 `DSH_ABOUT_NPMRC_CLEANUP=1 dsh plugin remove dsh-about`。
 
+> [!NOTE]
+> **官方桌面端用户**：Windows / macOS 官方桌面端把 DSH 打包在只读 `app.asar` 内，
+> 版本随桌面应用整体更新。本插件在该形态下「关于」为只读展示，不提供 DSH 一体安装；
+> 请用主界面左侧栏右下角的更新提示（或官网安装包）升级。插件自身更新仍可用，
+> 装完需要退出并重新打开桌面应用才会加载新版本。普通 npm 全局安装（含 Windows
+> `npm i -g @deepseek-ai/dsh`）不受影响，仍可一键更新。
+
 ## 安装
 
 > [!IMPORTANT]
