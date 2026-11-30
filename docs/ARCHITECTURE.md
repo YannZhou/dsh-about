@@ -93,7 +93,7 @@ Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超�
 
 ## 兼容性
 
-- `v1.8.2` 保留现有三平台实现；下一版本起停止 Windows/macOS 支持。浏览器半体根据宿主 `/describe.platform`（不是浏览器系统）显示一次迁移提示，Linux 不显示。固定 `localStorage` 标记按浏览器/站点记忆，禁用存储时退回模块内记忆；支持按钮、Esc 和遮罩关闭，并管理键盘焦点。
+- Windows / macOS / Linux 三平台完整支持。`v1.8.2` 引入过的「即将停止支持 Windows/macOS」一次性提示已在 `v2.0.4` 移除（平台已适配，不再提示）。
 - dsh CLI：0.x 全线支持（`dsh plugin add/remove` + `cordis.patch.yml` insert 层）。
 - 客户端图机制分界：dsh **0.1.2 起**按「包自身 name」给插件建客户端启动图，之前的版本接受裸名。本插件从 2.0.0 起把包名统一为裸名 `dsh-about`。
 

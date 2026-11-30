@@ -4,8 +4,6 @@
 
 DeepSeek Harness 设置中心「关于」分区插件：查看版本、检查更新、一键更新、看版本更新记录；也能看到**本插件自己的版本**并在有新版时一键更新它。
 
-> **平台支持预告**：当前版本仍保留 Windows / macOS / Linux 支持。dsh-about 计划在后续版本停止支持 Windows 和 macOS，推荐使用支持自动更新的官方桌面端。Windows/macOS 的普通 npm 宿主用户会看到一次可关闭的提示；官方桌面端不显示该提示，而是在「关于」里引导使用桌面应用自身的更新入口（左侧栏右下角的更新提示）。Linux 不弹出。详见 [v1.8.2 版本说明](docs/versions/v1.8.2.md)。
-
 ![dsh-about 设置中心「关于」分区](./assets/dsh-about.png)
 
 ## 功能

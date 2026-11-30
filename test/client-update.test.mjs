@@ -10,7 +10,6 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 	const mountedEffects = new Map(), localStorage = options.storage || new Map();
 	let data = initial, now = 0, calls = 0, stateIndex = 0, refIndex = 0, timerId = 0, component, plugin, dirty = false;
 	const previousFocus = { isConnected: true, focus() { document.activeElement = this; } };
-	const noticeButton = { focus() { document.activeElement = this; } };
 	const React = {
 		useState(value) {
 			const index = stateIndex++;
@@ -23,7 +22,6 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 		useRef(value) { const index = refIndex++; return refs[index] ||= { current: value }; },
 		useEffect(fn, deps) { effects.push({ fn, deps }); },
 		createElement(type, props, ...children) {
-			if (props?.["aria-labelledby"] === "dsh-about-platform-notice-title") props.ref.current = { querySelector: () => noticeButton };
 			return { type, props, children };
 		}
 	};
@@ -34,10 +32,8 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 	const document = { ...events("document"), activeElement: previousFocus, visibilityState: "visible", body: { innerText: "fixture" }, querySelector: () => null, createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild() {} } };
 	const context = vm.createContext({
 		window: { ...events("window"), location: { port: "3080" },
-			localStorage: {
-				getItem(key) { if (options.storageBlocked) throw new Error("Storage blocked"); return localStorage.get(key) ?? null; },
-				setItem(key, value) { if (options.storageBlocked) throw new Error("Storage blocked"); localStorage.set(key, value); }
-			}, __ModuleLoader__: { load({ factory }) { plugin = factory(() => React); } } },
+			localStorage: { getItem(key) { return localStorage.get(key) ?? null; }, setItem(key, value) { localStorage.set(key, value); } },
+			__ModuleLoader__: { load({ factory }) { plugin = factory(() => React); } } },
 		navigator: { platform: options.browserPlatform || "Win32", clipboard: options.clipboard },
 		document, Date: class extends Date { static now() { return now; } },
 		sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
@@ -61,9 +57,7 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 	const commitEffects = () => {
 		for (const [index, effect] of effects.entries()) {
 			const source = effect.fn.toString();
-			const selected = options.notice
-				? source.includes("claimPlatformNotice") || source.includes("platformNoticeVisible") || source.includes('fetch(ENDPOINT + "/describe")')
-				: (options.mountDescribe && source.includes('fetch(ENDPOINT + "/describe")')) || source.includes('"/update-status"') || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen") || (options.mountReleases && source.includes('"/releases"')) || (options.mountPlugin && source.includes("loadPluginInfo(false)"));
+			const selected = (options.mountDescribe && source.includes('fetch(ENDPOINT + "/describe")')) || source.includes('"/update-status"') || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen") || (options.mountReleases && source.includes('"/releases"')) || (options.mountPlugin && source.includes("loadPluginInfo(false)"));
 			if (!selected) continue;
 			const previous = mountedEffects.get(index);
 			if (previous && effect.deps?.every((value, i) => Object.is(value, previous.deps?.[i]))) continue;
@@ -77,7 +71,6 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 	return {
 		set(next) { data = next; }, advance(ms) { now += ms; }, tick, render, cleanup, storage,
 		localStorage,
-		get noticeFocused() { return document.activeElement === noticeButton; },
 		get focusRestored() { return document.activeElement === previousFocus; },
 		key(event) { listeners.get("document:keydown")?.(event); },
 		remount() { cleanup(); states.length = refs.length = 0; render(); commitEffects(); },
@@ -447,63 +440,15 @@ test("the surface lists only pending errors while the history menu lists all", a
 	page.cleanup();
 });
 
-const notice = (page) => findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-platform-notice-title");
-
-for (const platform of ["win32 x64", "darwin arm64"]) {
-	test(`${platform}: notice is dismissible and persists across remounts and reloads`, async () => {
-		const storage = new Map();
-		const page = mountStatus(undefined, { notice: true, platform, storage });
-		assert.equal(notice(page), null, "wait for the host platform before displaying");
+test("no platform support notice is rendered on any host platform", async () => {
+	// Windows/macOS 已完整适配，v2.0.4 起不再显示「即将停止支持」的一次性提示。
+	for (const platform of ["win32 x64", "darwin arm64", "linux x64"]) {
+		const page = mountStatus(undefined, { mountDescribe: true, platform });
 		await page.flush();
-		assert(notice(page));
-		assert.match(JSON.stringify(notice(page)), /计划在后续版本停止支持 Windows 和 macOS/);
-		assert.match(JSON.stringify(notice(page)), /官方桌面端/);
-		assert.match(JSON.stringify(notice(page)), /当前版本仍保留三平台支持/);
-		assert(page.noticeFocused, "focus moves to the close button");
-		findNode(notice(page), node => node.type === "button").props.onClick();
-		await page.flush(); assert.equal(notice(page), null); assert(page.focusRestored);
-		page.remount(); await page.flush(); assert.equal(notice(page), null); page.cleanup();
-		const reloaded = mountStatus(undefined, { notice: true, platform, storage });
-		await reloaded.flush(); assert.equal(notice(reloaded), null); reloaded.cleanup();
-	});
-}
-
-for (const platform of ["linux x64", "linux arm64", undefined, "freebsd x64"]) {
-	test(`${platform}: no desktop support notice and no storage marker`, async () => {
-		const page = mountStatus(undefined, { notice: true, platform, browserPlatform: "MacIntel" });
-		await page.flush(); assert.equal(notice(page), null); assert.equal(page.localStorage.size, 0); page.cleanup();
-	});
-}
-
-test("Escape closes the notice and Tab keeps focus inside it", async () => {
-	const page = mountStatus(undefined, { notice: true, platform: "win32 x64" });
-	await page.flush();
-	let prevented = false;
-	page.key({ key: "Tab", shiftKey: true, preventDefault() { prevented = true; } });
-	assert(prevented); assert(page.noticeFocused);
-	page.key({ key: "Escape" }); await page.flush(); assert.equal(notice(page), null); assert(page.focusRestored);
-	page.cleanup();
-});
-
-test("clicking inside the notice keeps it open; clicking the backdrop dismisses it", async () => {
-	const page = mountStatus(undefined, { notice: true, platform: "darwin arm64" });
-	await page.flush();
-	const overlay = findNode(page.render(), node => node.props?.className === "dsh-about-overlay");
-	overlay.props.onClick({ target: {}, currentTarget: overlay }); await page.flush(); assert(notice(page));
-	overlay.props.onClick({ target: overlay, currentTarget: overlay }); await page.flush(); assert.equal(notice(page), null);
-	page.cleanup();
-});
-
-test("disabled browser storage still shows a dismissible notice once per page lifetime", async () => {
-	const page = mountStatus(undefined, { notice: true, platform: "win32 x64", storageBlocked: true });
-	await page.flush(); assert(notice(page));
-	page.key({ key: "Escape" }); await page.flush(); assert.equal(notice(page), null);
-	page.remount(); await page.flush(); assert.equal(notice(page), null); page.cleanup();
-});
-
-test("a failed host description does not guess the platform from the browser", async () => {
-	const page = mountStatus(undefined, { notice: true, describe: { ok: false, platform: "win32 x64" } });
-	await page.flush(); assert.equal(notice(page), null); assert.equal(page.localStorage.size, 0); page.cleanup();
+		assert.equal(findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-platform-notice-title"), null, `${platform}: 不应再渲染平台支持提示`);
+		assert.equal(page.localStorage.size, 0, `${platform}: 不应再写提示已读标记`);
+		page.cleanup();
+	}
 });
 
 /* ───────────── 官方打包桌面端：只读「关于」页（desktop.managed=true） ───────────── */
@@ -516,12 +461,10 @@ const desktopDescribe = {
 	}
 };
 
-test("desktop managed: platform notice suppressed, no check/install affordance, management banner shown", async () => {
-	const page = mountStatus(undefined, { notice: true, platform: "win32 x64", describe: desktopDescribe });
+test("desktop managed: no check/install affordance, management banner shown", async () => {
+	const page = mountStatus(undefined, { mountDescribe: true, platform: "win32 x64", describe: desktopDescribe });
 	await page.flush();
 	await page.flush();
-	assert.equal(notice(page), null, "官方桌面端不应再弹「推荐使用官方桌面端」的迁移提示");
-	assert.equal(page.localStorage.size, 0, "提示被抑制时也不应写入已展示标记");
 	const tree = page.render();
 	const text = JSON.stringify(tree);
 	assert.equal(findNode(tree, node => node.type === "button" && node.children?.includes("检查更新")), null, "桌面端不渲染检查更新按钮");
