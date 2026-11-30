@@ -28,6 +28,8 @@
 import { connect } from "node:net";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, openSync, writeFileSync, rmSync, readFileSync, closeSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
 
@@ -169,39 +171,49 @@ function describeRaw() {
 	return "(no start command provided)";
 }
 
-// detached 裸 spawn（macOS/Windows / 无 systemd 的 Linux 兜底）。返回是否已派发。
-function spawnRawDetached() {
-	let argv = null;
-	if (RAW_ARGV && RAW_ARGV.length > 0) argv = RAW_ARGV;
-	else if (RAW_CMD_STR) argv = ["/bin/sh", "-c", RAW_CMD_STR];
+export function rawCommandArgv(rawArgv, rawCommand, platform = process.platform, comspec = process.env.ComSpec || "cmd.exe") {
+	if (Array.isArray(rawArgv) && rawArgv.length > 0 && typeof rawArgv[0] === "string") return rawArgv;
+	if (!rawCommand) return null;
+	// Keep the historical POSIX shell semantics. Windows has no /bin/sh; use its
+	// command processor only for the legacy string form. New callers should pass argv.
+	return platform === "win32" ? [comspec, "/d", "/s", "/c", rawCommand] : ["/bin/sh", "-c", rawCommand];
+}
+
+// detached raw spawn. Resolve only after Node confirms the child was actually
+// created; `spawn()` itself can return a ChildProcess and emit ENOENT later.
+export async function spawnRawDetached({
+	rawArgv = RAW_ARGV, rawCommand = RAW_CMD_STR, cwd = homeDir, env: childEnv = process.env,
+	platform = process.platform, spawnImpl = spawn, logFn = log
+} = {}) {
+	const argv = rawCommandArgv(rawArgv, rawCommand, platform, childEnv.ComSpec || childEnv.COMSPEC || "cmd.exe");
 	if (!argv) {
-		log("warn", "no raw launch command (DSH_WATCH_ARGV/DSH_WATCH_RAW_CMD missing)");
+		logFn("warn", "no raw launch command (DSH_WATCH_ARGV/DSH_WATCH_RAW_CMD missing)");
 		return false;
 	}
 	const [cmd, ...rest] = argv;
-	try {
-		const child = spawn(cmd, rest, {
-			cwd: homeDir,
-			// detached 必须保留：被拉起的 dsh 要能在本 once 看护退出后（乃至宿主
-			// 所在 cgroup/job 清理时）继续活着。
-			// Windows 实机（10.0.29680）测得：DETACHED_PROCESS 下 CREATE_NO_WINDOW
-			// 被系统忽略（windowsHide 加了也挡不住），窗口是否出现取决于被拉起
-			// 程序自己申不申请控制台——cmd.exe 会 AllocConsole 于是弹窗，而这里
-			// 拉起的 process.execPath 是 node/Electron，启动时不申请控制台，实测
-			// 不出现窗口。故 windowsHide 在此是 detached 语义下的空操作，只为与
-			// 其他调用点写法一致而保留。
-			detached: true,
-			windowsHide: true,
-			stdio: "ignore",
-			env: process.env
+	return new Promise((resolve) => {
+		let child;
+		let settled = false;
+		const finish = (ok, error) => {
+			if (settled) return;
+			settled = true;
+			if (error) logFn("warn", `raw launch spawn failed: ${cmd}: ${error.message || error}`);
+			resolve(ok);
+		};
+		try {
+			child = spawnImpl(cmd, rest, {
+				cwd,
+				// detached 必须保留：被拉起的 dsh 要能在本 once 看护退出后（乃至宿主
+				// 所在 cgroup/job 清理时）继续活着。
+				detached: true, windowsHide: true, stdio: "ignore", env: childEnv
+			});
+		} catch (error) { finish(false, error); return; }
+		child.once("error", (error) => finish(false, error));
+		child.once("spawn", () => {
+			child.unref();
+			finish(true);
 		});
-		child.on("error", () => {});
-		child.unref();
-		return true;
-	} catch {
-		log("warn", `raw launch spawn failed: ${cmd}`);
-		return false;
-	}
+	});
 }
 
 // 分层拉起（返回是否已发出启动请求）：
@@ -209,7 +221,7 @@ function spawnRawDetached() {
 //   2) 本进程在 transient 单元内（更新场景由 systemd-run 派发）→ 裸拉起必须再
 //      包一层独立 transient 单元，否则 once 退出时 cgroup 清理会连带杀掉新 dsh；
 //   3) 否则 detached 裸 spawn。
-function startService(port, unit) {
+async function startService(port, unit) {
 	const st = unitState(unit);
 	if (HAS_SYSTEMCTL) {
 		if (st === "active") {
@@ -264,7 +276,7 @@ function startService(port, unit) {
 		return false;
 	}
 	log("info", `raw launch: ${describeRaw()}`);
-	const ok = spawnRawDetached();
+	const ok = await spawnRawDetached();
 	if (ok) log("info", "raw launch issued (detached process)");
 	return ok;
 }
@@ -279,42 +291,90 @@ function startService(port, unit) {
 //      自行退出，超时必为残留；覆盖 pid 被复用导致判活失灵的场景）。
 // 并发下两个进程同时判陈旧时，只有一个能 wx 重建成功，另一个拿到 null 退出，
 // 行为仍正确。
-function tryOnceLock() {
+export function lockGuardCommand(lockPath, platform = process.platform) {
+	const hold = "process.stdin.resume(); process.stdin.on('end', () => process.exit(0)); process.stdout.write('LOCKED\\n'); setInterval(() => {}, 1000);";
+	if (platform === "win32") {
+		const name = `Local\\dsh-watchdog-once-${createHash("sha256").update(path.resolve(lockPath).toLowerCase()).digest("hex")}`;
+		const escaped = name.replaceAll("'", "''");
+		const script = `$mutex = [System.Threading.Mutex]::new($false, '${escaped}'); $owned = $false; try { try { $owned = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $owned = $true }; if (-not $owned) { exit 73 }; [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); while ($null -ne [Console]::In.ReadLine()) {} } finally { if ($owned) { $mutex.ReleaseMutex() }; $mutex.Dispose() }`;
+		return { command: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script] };
+	}
+	if (platform === "darwin") return { command: "lockf", args: ["-t", "0", lockPath, process.execPath, "-e", hold] };
+	return { command: "flock", args: ["-F", "-n", lockPath, process.execPath, "-e", hold] };
+}
+
+function acquireKernelLock(lockPath, { platform = process.platform, spawnImpl = spawn, timeoutMs = 5000 } = {}) {
+	const { command, args } = lockGuardCommand(lockPath, platform);
+	return new Promise((resolve) => {
+		let child;
+		let settled = false;
+		let output = "";
+		const finish = (release) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			if (!release) child?.kill();
+			resolve(release);
+		};
+		let timer;
+		try {
+			child = spawnImpl(command, args, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+		} catch { finish(null); return; }
+		child.stdout?.on("data", (chunk) => {
+			output += String(chunk);
+			if (/(?:^|\r?\n)LOCKED\r?\n/.test(output)) finish(() => { try { child.stdin?.end(); } catch {} });
+		});
+		child.once("error", () => finish(null));
+		child.once("close", () => finish(null));
+		timer = setTimeout(() => finish(null), timeoutMs);
+	});
+}
+
+/** Acquire the kernel mutex before inspecting/reclaiming the legacy PID marker.
+ * New watchdogs serialize stale cleanup; the marker remains compatible with
+ * older once processes, which only check the existing LOCKFILE. */
+export async function tryOnceLock({ lockFile = LOCKFILE, maxRuntime = MAX_RUNTIME, pidValue = process.pid, platform = process.platform, acquireMutex = acquireKernelLock } = {}) {
+	const releaseMutex = await acquireMutex(`${lockFile}.guard`, { platform });
+	if (!releaseMutex) {
+		log("warn", `[once] unable to acquire kernel lock guard: ${lockFile}.guard`);
+		return null;
+	}
 	for (let attempt = 0; attempt < 2; attempt++) {
 		try {
-			const fd = openSync(LOCKFILE, "wx");
-			writeFileSync(fd, String(process.pid));
+			const fd = openSync(lockFile, "wx");
+			writeFileSync(fd, String(pidValue));
 			let released = false;
 			const release = () => {
 				if (released) return;
 				released = true;
 				try { closeSync(fd); } catch { /* 忽略 */ }
-				try { rmSync(LOCKFILE, { force: true }); } catch { /* 忽略 */ }
+				try { rmSync(lockFile, { force: true }); } catch { /* 忽略 */ }
+				try { releaseMutex(); } catch { /* Kernel drops it when helper exits. */ }
 			};
-			// 兜底：未捕获异常等走不到正常 release 的退出路径，也尽量放锁
 			process.once("exit", release);
 			return release;
 		} catch {
-			if (attempt > 0) return null; // 重试仍失败 → 确有活实例在跑
+			if (attempt > 0) break;
 			try {
-				const holder = Number(String(readFileSync(LOCKFILE, "utf8")).trim());
-				const ageMs = Date.now() - statSync(LOCKFILE).mtimeMs;
-				const holderDead = holder > 0 && holder !== process.pid && !pidAlive(holder, null);
-				const expired = ageMs > (MAX_RUNTIME + 60) * 1000;
+				const holder = Number(String(readFileSync(lockFile, "utf8")).trim());
+				const ageMs = Date.now() - statSync(lockFile).mtimeMs;
+				const holderDead = holder > 0 && holder !== pidValue && !pidAlive(holder, null);
+				const expired = ageMs > (maxRuntime + 60) * 1000;
 				if (holderDead || expired) {
-					log("warn", `[once] removing stale lock (holder pid=${holder || "?"}, age=${Math.round(ageMs / 1000)}s): ${LOCKFILE}`);
-					rmSync(LOCKFILE, { force: true });
+					log("warn", `[once] removing stale lock (holder pid=${holder || "?"}, age=${Math.round(ageMs / 1000)}s): ${lockFile}`);
+					rmSync(lockFile, { force: true });
 					continue;
 				}
 			} catch { /* 读不到/判不了 → 保守按有实例处理 */ }
-			return null; // 已有实例在跑
+			break;
 		}
 	}
+	releaseMutex();
 	return null;
 }
 
 async function onceMain() {
-	const release = tryOnceLock();
+	const release = await tryOnceLock();
 	if (!release) {
 		log("warn", `[once] another watchdog once already running (lock=${LOCKFILE}); exiting`);
 		process.exit(1);
@@ -423,7 +483,7 @@ async function onceMain() {
 			break;
 		}
 		const t0 = Date.now();
-		if (startService(PORT, UNIT)) {
+		if (await startService(PORT, UNIT)) {
 			log("info", `[once] waiting for port ${PORT} to come up...`);
 			let ready = false;
 			while (Date.now() - t0 < START_TIMEOUT * 1000) {
@@ -473,7 +533,10 @@ async function main() {
 	process.exit(2);
 }
 
-main().catch((err) => {
-	log("error", `unhandled: ${err instanceof Error ? err.stack : String(err)}`);
-	process.exit(1);
-});
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
+if (invokedPath === path.resolve(fileURLToPath(import.meta.url))) {
+	main().catch((err) => {
+		log("error", `unhandled: ${err instanceof Error ? err.stack : String(err)}`);
+		process.exit(1);
+	});
+}

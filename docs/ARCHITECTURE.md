@@ -73,9 +73,9 @@
 
 | 模块 | 职责 |
 |---|---|
-| `install-context.mjs` | 实际 dsh 包根、当前 Node/npm、prefix、CLI 链接、peer provider |
+| `install-context.mjs` | 实际 dsh 包根、当前 Node/npm、prefix、CLI 链接、peer provider；拒绝 `*.asar` 只读运行时 |
 | `update-jobs.mjs` / `update-worker.mjs` | 分离任务、复制运行代码、启动确认和持久结果 |
-| `update-transaction.mjs` | 试装和正式安装共用 npm 与版本核验流程，以及快照、重试和回滚 |
+| `update-transaction.mjs` | 试装和正式安装共用 npm 与版本核验流程，以及快照、重试和回滚；npm 12 / 11.19+ 才传 `--allow-scripts`；Windows 正式安装遇到普通失败直接回滚，Linux/macOS 保留原有的一次 `--force` 重试；安装脚本被拦时仍可补偿重试 |
 | `update-preflight.mjs` / `update-diagnostics.mjs` | 隔离数据目录与 Web 就绪检查，逐阶段失败诊断与脱敏 |
 | `process-runner.mjs` | 进程组/Windows 进程树终止、systemd 安装单元停止确认 |
 | `background-launch.mjs` / `background-entry.mjs` | 脱离宿主派发和安全传递环境 |
@@ -86,16 +86,32 @@ Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超�
 
 启动器成功且看护确认初始化后，宿主才会退出。更新成功后，dsh web 的自动重启委托给包内的一次性看护 `dsh-watchdog once`：等宿主退出 → 等 3 秒 → 优先 `systemctl --user start dsh-web`，systemd 不可用才退回落 `dsh web --no-open` → 端口就绪后看护自动退出、零常驻。决策日志在 `$DSH_HOME/dsh-watchdog.log`。
 
-- `bin/dsh-watchdog.mjs`（纯 Node）：三平台首选，node 是 dsh 运行时必有依赖，零新增依赖，Windows / macOS / Linux 同一套。
+- `bin/dsh-watchdog.mjs`（Node 主体）：三平台首选，node 是 dsh 运行时必有依赖；一次性看护使用系统已有的进程锁原语（Windows 命名 Mutex、macOS `lockf`、Linux `flock`），不引入 npm 依赖。
 - `bin/dsh-watchdog`（bash）：Linux 专用，覆盖「常驻 + systemd 用户服务」高级场景。
 - **Linux + systemd 的特殊性**：看护进程放进独立 transient 单元（独立 cgroup）。实测宿主退出时 systemd 会清空 dsh-web 服务 cgroup 内的全部子进程，普通 detached 派生必死；transient 单元不受影响。更新后"白屏无人拉起"的根因即此。
-- **macOS / Windows**：无 systemd，宿主 detached 派生 Node 看护。npm 优先由当前 Node 执行 npm CLI JS；Windows 进程树终止使用 `taskkill /T /F`。
+- **macOS / Windows**：无 systemd，宿主 detached 派生 Node 看护。npm 优先由当前 Node 执行 npm CLI JS；Windows 在安装命令运行前将其加入 Job Object。命令退出或超时时，只有确认该作业中没有存活进程，才允许回滚；不能确认时保留快照。
 
 ## 兼容性
 
 - `v1.8.2` 保留现有三平台实现；下一版本起停止 Windows/macOS 支持。浏览器半体根据宿主 `/describe.platform`（不是浏览器系统）显示一次迁移提示，Linux 不显示。固定 `localStorage` 标记按浏览器/站点记忆，禁用存储时退回模块内记忆；支持按钮、Esc 和遮罩关闭，并管理键盘焦点。
 - dsh CLI：0.x 全线支持（`dsh plugin add/remove` + `cordis.patch.yml` insert 层）。
 - 客户端图机制分界：dsh **0.1.2 起**按「包自身 name」给插件建客户端启动图，之前的版本接受裸名。本插件从 2.0.0 起把包名统一为裸名 `dsh-about`。
+
+## 官方桌面端（只读运行时）
+
+官方 Windows/macOS 桌面端把 dsh 打包在只读 `app.asar` 内，版本随桌面应用整体更新（electron-updater 换安装包），与 npm 全局安装是两套东西。插件在宿主侧用两个信号判定这种形态（`desktopRuntimeInfo`）：
+
+1. `process.versions.electron` 存在（Electron-as-Node 宿主）；
+2. 下列任一决定性信号：`ctx.get("profileContext").packageManager` 存在（打包应用注入自带运行时）、`profileContext.name === "desktop"`（部分版本暴露 profile 身份），或运行中的 dsh 包根位于 `*.asar` 路径内。
+
+两者同时成立即 `managed=true`，此时：
+
+- `POST /dsh-about/update` 直接 `409 desktop-managed`（不再进入预检/安装），`GET /dsh-about/versions` 返回空列表，避免旧客户端或手调 API 触发对只读 `app.asar` 的写入与不可恢复的回滚；
+- `POST /dsh-about/check` 只按官方 RC 通道（npm `latest/next`）判断是否有更新，alpha 等开发者预览版仅作为 `preview` 详情返回——官方桌面端跟随 RC、不安装预览版；
+- 客户端「关于」变为只读展示：显示当前版本（随桌面应用更新）与版本更新记录，隐藏「检查更新 / 选择版本安装」，提示使用桌面应用自身入口（主界面左侧栏右下角的更新提示）或手动下载安装包；
+- 插件自更新（`dsh plugin add`）仍可用（profile 可写、内置 pnpm/dsh CLI），但**不自动重启桌面应用**，返回 `restartRequired:true` 并提示退出并重新打开 DeepSeek Harness。
+
+`resolveInstallContext()` 额外拒绝 `*.asar` 内的包根，作为预检修复后仍可能触发写入的第二道防线。普通 npm/Node 宿主（含 Linux）`managed=false`，原有行为不变。
 
 ## 包名约定（重要）
 

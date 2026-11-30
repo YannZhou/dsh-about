@@ -44,6 +44,12 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 		fetch: async (url) => {
 			if (url.endsWith("/describe")) return { json: async () => options.describe || { ok: true, platform: options.platform, version: "1.0.0" } };
 			if (url.endsWith("/failure-history")) return { json: async () => options.failureHistory || { ok: true, failures: [] } };
+			// 新增的可按 URL 指定响应的端点（桌面端只读 / Node 兼容性 / 插件自更新回归用）。
+			if (options.releases && url.includes("/releases")) return { json: async () => options.releases };
+			if (options.check && url.endsWith("/check")) return { json: async () => options.check };
+			if (options.versions && url.endsWith("/versions")) return { json: async () => options.versions };
+			if (options.pluginInfo && (url.endsWith("/plugin") || url.includes("/plugin?force=1"))) return { json: async () => options.pluginInfo };
+			if (options.pluginUpdateResult && url.endsWith("/plugin-update")) return { json: async () => options.pluginUpdateResult };
 			calls++; return { json: async () => data };
 		},
 		setInterval(fn, ms) { const id = ++timerId; intervals.set(id, { fn, ms }); return id; },
@@ -57,7 +63,7 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 			const source = effect.fn.toString();
 			const selected = options.notice
 				? source.includes("claimPlatformNotice") || source.includes("platformNoticeVisible") || source.includes('fetch(ENDPOINT + "/describe")')
-				: (options.mountDescribe && source.includes('fetch(ENDPOINT + "/describe")')) || source.includes('"/update-status"') || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen");
+				: (options.mountDescribe && source.includes('fetch(ENDPOINT + "/describe")')) || source.includes('"/update-status"') || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen") || (options.mountReleases && source.includes('"/releases"')) || (options.mountPlugin && source.includes("loadPluginInfo(false)"));
 			if (!selected) continue;
 			const previous = mountedEffects.get(index);
 			if (previous && effect.deps?.every((value, i) => Object.is(value, previous.deps?.[i]))) continue;
@@ -498,4 +504,152 @@ test("disabled browser storage still shows a dismissible notice once per page li
 test("a failed host description does not guess the platform from the browser", async () => {
 	const page = mountStatus(undefined, { notice: true, describe: { ok: false, platform: "win32 x64" } });
 	await page.flush(); assert.equal(notice(page), null); assert.equal(page.localStorage.size, 0); page.cleanup();
+});
+
+/* ───────────── 官方打包桌面端：只读「关于」页（desktop.managed=true） ───────────── */
+
+const desktopDescribe = {
+	ok: true, platform: "win32 x64", version: "0.2.2-rc.5", webVersion: "0.2.2-rc.5", nonce: "fixture",
+	desktop: {
+		managed: true, profile: "desktop", appVersion: "0.2.2-rc.5",
+		installRoot: "C:\\Users\\fixture\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh"
+	}
+};
+
+test("desktop managed: platform notice suppressed, no check/install affordance, management banner shown", async () => {
+	const page = mountStatus(undefined, { notice: true, platform: "win32 x64", describe: desktopDescribe });
+	await page.flush();
+	await page.flush();
+	assert.equal(notice(page), null, "官方桌面端不应再弹「推荐使用官方桌面端」的迁移提示");
+	assert.equal(page.localStorage.size, 0, "提示被抑制时也不应写入已展示标记");
+	const tree = page.render();
+	const text = JSON.stringify(tree);
+	assert.equal(findNode(tree, node => node.type === "button" && node.children?.includes("检查更新")), null, "桌面端不渲染检查更新按钮");
+	assert.equal(findNode(tree, node => node.type === "button" && node.children?.includes("选择版本安装")), null, "桌面端不渲染选择版本安装按钮");
+	assert.equal(findNode(tree, node => node.props?.className?.includes("dsh-about-update-line") && JSON.stringify(node).includes("点「检查更新」")), null);
+	assert.match(text, /桌面应用管理/);
+	assert.match(text, /当前 DSH 由 DeepSeek Harness 桌面应用管理，版本随桌面应用更新。请使用主界面左侧栏右下角的更新提示升级；也可以从官网下载安装包覆盖安装。/);
+	assert.match(text, /本页仅展示版本信息与版本更新记录，不提供 DSH 安装操作。/);
+	assert.match(text, /（随桌面应用更新）/);
+	page.cleanup();
+});
+
+test("desktop managed: alpha release rows are marked as not installable from the desktop", async () => {
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		mountReleases: true,
+		describe: desktopDescribe,
+		releases: {
+			ok: true, fresh: false,
+			releases: [
+				{ version: "0.2.3-alpha.3", kind: "alpha", prerelease: true, publishedAt: "2026-11-28", body: "" },
+				{ version: "0.2.2-rc.5", kind: "rc", prerelease: true, publishedAt: "2026-11-18", body: "" }
+			]
+		}
+	});
+	await page.flush();
+	await page.flush();
+	await page.flush();
+	const text = JSON.stringify(page.render());
+	assert.match(text, /开发者预览版（桌面端不安装）/);
+	assert.doesNotMatch(text, /"开发者预览版"/, "alpha 行的角标文案应带桌面端不安装说明");
+	assert.match(text, /"v0\.2\.2-rc\.5"/);
+	page.cleanup();
+});
+
+test("npm mode still renders the check-update button and no desktop banner (regression)", async () => {
+	const page = mountStatus(undefined, { mountDescribe: true, describe: { ok: true, platform: "linux x64", version: "0.2.2-rc.5" } });
+	await page.flush();
+	await page.flush();
+	const tree = page.render();
+	assert(findNode(tree, node => node.type === "button" && node.children?.includes("检查更新")), "普通 npm 安装保持原有一键更新入口");
+	assert.doesNotMatch(JSON.stringify(tree), /桌面应用管理/);
+	assert.doesNotMatch(JSON.stringify(tree), /随桌面应用更新/);
+	page.cleanup();
+});
+
+test("plugin update with restartRequired tells the user to reopen the desktop app and never shows auto-restart", async () => {
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		mountPlugin: true,
+		describe: desktopDescribe,
+		pluginInfo: { ok: true, version: "2.0.1", latest: "2.0.2", newest: "2.0.2", updateAvailable: true, installMode: "npm", profile: "desktop", source: "npm" },
+		pluginUpdateResult: { ok: true, version: "2.0.2", restarting: false, restartRequired: true }
+	});
+	await page.flush();
+	await page.flush();
+	const versionLink = findNode(page.render(), node => node.type === "button" && node.props?.className?.includes("dsh-about-ver-link"));
+	assert(versionLink, "插件版本行可点击");
+	await versionLink.props.onClick();
+	await page.flush();
+	const updateButton = findNode(page.render(), node => node.type === "button" && node.children?.includes("更新到 v2.0.2"));
+	assert(updateButton, "插件更新弹窗已打开");
+	assert.match(JSON.stringify(page.render()), /装完后需要退出并重新打开 DeepSeek Harness 才会生效/);
+	await updateButton.props.onClick();
+	await page.flush();
+	await page.flush();
+	const text = JSON.stringify(page.render());
+	assert.match(text, /插件 v2\.0\.2 已安装。请退出并重新打开 DeepSeek Harness 才会加载新插件/);
+	assert.match(text, /插件已更新，需要重新启动桌面应用/);
+	assert.doesNotMatch(text, /正在自动重启/);
+	assert.doesNotMatch(text, /正在重启 dsh/);
+	assert.doesNotMatch(text, /请手动运行：dsh web/);
+	page.cleanup();
+});
+
+test("npm mode picker disables versions whose Node range excludes the current Node", async () => {
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "win32 x64", version: "0.2.2-rc.5" },
+		check: {
+			ok: true, current: "0.2.2-rc.5", latest: "0.2.2-rc.5", next: "0.2.2-rc.5",
+			newest: "0.2.4", newestKind: "alpha", updateAvailable: true,
+			newestNodeRange: "^24.22.3 || >=26.13.1", newestNodeCompatible: false,
+			desktopManaged: false, github: null
+		},
+		versions: {
+			ok: true, current: "0.2.2-rc.5", latest: "0.2.2-rc.5", next: "0.2.2-rc.5", newest: "0.2.4",
+			versions: [
+				{ version: "0.2.4", kind: "alpha", onNpm: true, tags: ["alpha"], nodeRange: "^24.22.3 || >=26.13.1", nodeCompatible: false },
+				{ version: "0.2.3", kind: "rc", onNpm: true, tags: [], nodeRange: ">=24.9.0", nodeCompatible: true }
+			]
+		}
+	});
+	await page.flush();
+	await page.flush();
+	const checkButton = findNode(page.render(), node => node.type === "button" && node.children?.includes("检查更新"));
+	assert(checkButton);
+	await checkButton.props.onClick();
+	await page.flush();
+	assert.match(JSON.stringify(page.render()), /最新版本 v0\.2\.4 要求 Node \^24\.22\.3 \|\| >=26\.13\.1，当前 Node 不满足/);
+	const incompatibleRow = findNode(page.render(), node => node.props?.role === "radio" && JSON.stringify(node).includes("v0.2.4"));
+	assert(incompatibleRow, "Node 不满足的版本行仍在列表中（带说明）");
+	assert.match(incompatibleRow.props.className, /dsh-about-version-disabled/);
+	assert.equal(incompatibleRow.props["aria-disabled"], true);
+	assert.match(JSON.stringify(incompatibleRow), /当前 Node 不满足 v0\.2\.4 的要求（要求 \^24\.22\.3 \|\| >=26\.13\.1）/);
+	await incompatibleRow.props.onClick();
+	assert.equal(findNode(page.render(), node => node.props?.role === "radio" && node.props?.["aria-checked"] === true && JSON.stringify(node).includes("v0.2.4")), null, "点击灰项不会选中它");
+	const compatibleSelected = findNode(page.render(), node => node.props?.role === "radio" && node.props?.["aria-checked"] === true && JSON.stringify(node).includes("v0.2.3"));
+	assert(compatibleSelected, "默认优先选中当前 Node 可安装的版本");
+	const installButton = findNode(page.render(), node => node.type === "button" && node.children?.includes("安装所选版本"));
+	assert(installButton);
+	assert.equal(Boolean(installButton.props.disabled), false, "选中兼容版本时安装按钮可用");
+	page.cleanup();
+});
+
+test("desktop managed: historical failure diagnostics still render, without install actions", async () => {
+	const page = mountStatus({
+		ok: true, stage: "installed", inProgress: false,
+		lastFailure: {
+			id: "desktop-history", kind: "dsh", target: "0.2.3-alpha.1", stage: "preflight",
+			summary: "fixture desktop history", rolledBack: false, checks: []
+		}
+	}, { mountDescribe: true, describe: desktopDescribe });
+	await page.flush();
+	await page.flush();
+	const tree = page.render();
+	assert(findNode(tree, node => node.type === "details" && JSON.stringify(node).includes("上次更新失败")));
+	assert.match(JSON.stringify(tree), /fixture desktop history/);
+	assert.equal(findNode(tree, node => node.type === "button" && node.children?.includes("检查更新")), null);
+	page.cleanup();
 });

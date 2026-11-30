@@ -179,6 +179,8 @@ for (const mode of ["fail", "bad-version"]) test(`${mode} restores package conte
  const f = fixture(t, mode);
  const result = await runUpdateTransaction(f.config);
  assert.equal(result.ok, false); assert.equal(result.rolledBack, true, result.out); assert.equal(result.needsRecovery, false);
+ const attempts = fs.readFileSync(f.calls, "utf8").trim().split("\n").map(line => JSON.parse(line).args.includes("--force"));
+ assert.deepEqual(attempts, process.platform === "win32" ? [false] : [false, true], "only the live POSIX install retries an ordinary failure");
  assert.equal(installed(f), "1.2.3"); assert.equal((await verifyInstall(f.context, "1.2.3")).ok, true);
  assert(!fs.readdirSync(path.dirname(f.installRoot)).some(n => n.startsWith(".dsh-rollback-")));
 });
@@ -210,7 +212,7 @@ test("termination failure keeps the snapshot and never rolls back over a live wr
 
 test("spawn failures settle without waiting for the timeout", async () => {
  const result = await runCommand(path.join(process.cwd(), "does-not-exist-fixture"), [], { timeoutMs: 2000 });
- assert.equal(result.ok, false); assert.equal(result.stopped, true); assert.equal(result.timedOut, false);
+ assert.equal(result.ok, false); assert.equal(result.stopped, process.platform !== "win32", "Windows helper must fail closed without a Job stop marker"); assert.equal(result.timedOut, false);
 });
 
 for (const mode of ["success", "fail"]) test(`worker survives host death and persists ${mode} using staged runtime`, async t => {

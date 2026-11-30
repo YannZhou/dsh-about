@@ -12,13 +12,18 @@ export async function importHost() {
 	return import(new URL("../../lib/index.js", import.meta.url).href);
 }
 
-/** 启动一个只服务 /dsh-about 的最小宿主。 */
-export async function startHost(mod) {
+/** 启动一个只服务 /dsh-about 的最小宿主。
+ *  options.profileContext 供桌面端判定用（真实宿主由 profile-boot 提供该服务）。 */
+export async function startHost(mod, options = {}) {
 	const routes = [];
 	const ctx = {
 		// 真实 ctx.effect 负责注册/清理副作用；测试里同步执行拿到注册结果即可。
 		effect(fn) {
 			return fn();
+		},
+		// 插件通过 ctx.get("profileContext") 读取宿主 profile 身份（桌面端判定信号）。
+		get(name) {
+			return name === "profileContext" ? options.profileContext : undefined;
 		},
 		webServer: {
 			register(route) {
