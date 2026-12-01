@@ -25,11 +25,11 @@
 //           单元内则用独立 transient 单元裸拉起，避免 cgroup 清理连带；否则
 //           detached 裸 spawn——macOS/Windows 兜底）→ 等端口就绪 → 自动退出
 // 任一阶段到上限都记日志退出，绝不静默长驻。
-import { connect } from "node:net";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, openSync, writeFileSync, rmSync, readFileSync, closeSync, statSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { get as httpGet } from "node:http";
 import os from "node:os";
 import path from "node:path";
 
@@ -43,6 +43,13 @@ let homeDir = env.DSH_HOME || path.join(os.homedir(), ".dsh");
 let PORT = Number(env.DSH_WATCH_PORT || 3080);
 let UNIT = env.DSH_WATCH_UNIT || "dsh-web";
 let pid = Number(env.DSH_WATCH_PID || 0);
+// 宿主实际监听地址与 cwd：更新后裸拉起必须继续用原工作目录，
+// 探测也必须打到实际绑定地址（::1 / 127.0.0.2 等）。
+const normalizeHost = (value) => value === "0.0.0.0" || value === "" || value === undefined ? "127.0.0.1"
+	: value === "::" || value === "[::]" ? "::1"
+		: String(value).replace(/^\[|\]$/g, "");
+let WATCH_HOST = normalizeHost(env.DSH_WATCH_HOST);
+const WATCH_CWD = env.DSH_WATCH_CWD || homeDir;
 
 const COUNTDOWN = Number(env.DSH_WATCH_COUNTDOWN || 3);
 const POLL = Number(env.DSH_WATCH_POLL || 2);
@@ -86,22 +93,24 @@ const HAS_SYSTEMCTL = !NO_SYSTEMD && !isWin && hasBin("systemctl");
 const HAS_SYSTEMD_RUN = !NO_SYSTEMD && !isWin && hasBin("systemd-run");
 
 // ----------------------------- 健康检查 --------------------------------------
-// 端口可用：能建立 TCP 连接即算“在线”（与 bash 的 /dev/tcp 探测一致，
-// 不需要 curl；HTTP 语义由拉起后的真实服务保证）。
+// 端口可用：必须收到 HTTP 响应才算「服务已就绪」。只看 TCP connect 会把
+// 「端口已绑定、进程随后初始化失败」误判为成功（更新后无人再拉起）。
 function portUp(port) {
 	return new Promise((resolve) => {
-		const sock = connect({ host: "127.0.0.1", port: port || PORT });
 		let done = false;
 		const finish = (ok) => {
 			if (done) return;
 			done = true;
-			sock.destroy();
 			resolve(ok);
 		};
-		sock.setTimeout(2000);
-		sock.once("connect", () => finish(true));
-		sock.once("timeout", () => finish(false));
-		sock.once("error", () => finish(false));
+		const req = httpGet({ hostname: WATCH_HOST, port: port || PORT, path: "/", timeout: 2000 }, (res) => {
+			// DSH 的首页可能是 200/303/401/403，都是有效 HTTP 服务证据。
+			res.resume();
+			res.once("end", () => finish(true));
+			res.once("error", () => finish(false));
+		});
+		req.once("timeout", () => { req.destroy(); finish(false); });
+		req.once("error", () => finish(false));
 	});
 }
 
@@ -182,7 +191,7 @@ export function rawCommandArgv(rawArgv, rawCommand, platform = process.platform,
 // detached raw spawn. Resolve only after Node confirms the child was actually
 // created; `spawn()` itself can return a ChildProcess and emit ENOENT later.
 export async function spawnRawDetached({
-	rawArgv = RAW_ARGV, rawCommand = RAW_CMD_STR, cwd = homeDir, env: childEnv = process.env,
+	rawArgv = RAW_ARGV, rawCommand = RAW_CMD_STR, cwd = WATCH_CWD, env: childEnv = process.env,
 	platform = process.platform, spawnImpl = spawn, logFn = log
 } = {}) {
 	const argv = rawCommandArgv(rawArgv, rawCommand, platform, childEnv.ComSpec || childEnv.COMSPEC || "cmd.exe");
@@ -259,7 +268,7 @@ async function startService(port, unit) {
 		try {
 			const argv = RAW_ARGV || (RAW_CMD_STR ? ["/bin/sh", "-c", RAW_CMD_STR] : null);
 			if (!argv) return false;
-			writeFileSync(payload, JSON.stringify({ argv, env: process.env, cwd: homeDir }), { mode: 0o600, flag: "wx" });
+			writeFileSync(payload, JSON.stringify({ argv, env: process.env, cwd: WATCH_CWD }), { mode: 0o600, flag: "wx" });
 			// Preserve the complete environment without credentials in process args.
 			// The supervisor stays alive with dsh, keeping its transient unit alive.
 			const bootstrap = `const fs=require('node:fs');const{spawn}=require('node:child_process');const file=process.argv[1];const c=JSON.parse(fs.readFileSync(file,'utf8'));fs.rmSync(file);const child=spawn(c.argv[0],c.argv.slice(1),{env:c.env,cwd:c.cwd,stdio:'inherit',windowsHide:true});child.once('error',()=>{process.exitCode=1;});child.once('close',code=>{process.exitCode=code??1;});`;
@@ -460,6 +469,7 @@ async function onceMain() {
 	let countdownDone = false;
 	let fails = 0;
 	let activatingSince = 0;
+	let activeSince = 0;
 	while (Date.now() < deadline) {
 		if (await portUp(PORT)) {
 			log("info", `[once] service is UP on port ${PORT}; one-shot done, exiting`);
@@ -467,11 +477,19 @@ async function onceMain() {
 		}
 		const st = unitState(UNIT);
 		if (st === "active") {
-			// systemd 单元活着但端口没起（可能仍在启动）→ 让 systemd 自己处理，
-			// 只轮询，不 restart 活跃实例（避免误伤）。
+			// systemd 单元活着但端口没起（可能仍在启动）。给 START_TIMEOUT 的
+			// 启动窗口；超时仍无 HTTP 响应则视为挂死，走 startService 的
+			// active → restart 分支，而不是一直等到 MAX_RUNTIME 放弃。
+			if (activeSince === 0) activeSince = Date.now();
+			if (Date.now() - activeSince > START_TIMEOUT * 1000) {
+				log("warn", `[once] unit=active but port ${PORT} still down after ${START_TIMEOUT}s; restarting ${UNIT}`);
+				activeSince = 0;
+				await startService(PORT, UNIT);
+			}
 			await sleep(2000);
 			continue;
 		}
+		activeSince = 0;
 		if (st === "activating") {
 			if (activatingSince === 0) activatingSince = Date.now();
 			if (Date.now() - activatingSince > 60 * 1000) {
@@ -537,6 +555,7 @@ async function main() {
 		if (a === "--pid") pid = Number(args[i + 1] ?? pid);
 		else if (a === "--port") PORT = Number(args[i + 1] ?? PORT);
 		else if (a === "--unit") UNIT = args[i + 1] ?? UNIT;
+		else if (a === "--host") WATCH_HOST = normalizeHost(args[i + 1]);
 	}
 	const cmd = args.find((a) => !a.startsWith("--")) || "";
 	if (cmd === "check") {

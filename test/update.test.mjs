@@ -1,15 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { makeFixture } from "./helpers/update-fixture.mjs";
-import { runUpdateTransaction, snapshotInstall, restoreSnapshot, verifyInstall } from "../lib/update-transaction.mjs";
+import { pruneBackups, runUpdateTransaction, snapshotInstall, restoreSnapshot, verifyInstall } from "../lib/update-transaction.mjs";
 import { resolveInstallContext, cliEntry, packageRootFromEntry, resolveNpmCommand } from "../lib/install-context.mjs";
 import { runCommand } from "../lib/process-runner.mjs";
 import { startUpdateJob, waitForUpdateJob } from "../lib/update-jobs.mjs";
-import { acquireUpdateLock, releaseUpdateLock, readUpdateStatus, writeJsonAtomic, readJson, processIdentity, ownerAlive, sleep } from "../lib/update-state.mjs";
+import { acquireUpdateLock, releaseUpdateLock, readUpdateStatus, writeJsonAtomic, readJson, processIdentity, ownerAlive, sleep, pruneJobDirectories } from "../lib/update-state.mjs";
 import { launchBackground } from "../lib/background-launch.mjs";
 import { lastUpdateFailure, recordUpdateFailure, updateFailureHistory, registryMissingPackage } from "../lib/update-diagnostics.mjs";
 
@@ -559,4 +560,68 @@ test("transient watchdog preserves environment when relaunching without a known 
  watchdogPid=ready.pid;await until(()=>fs.existsSync(record),10000);
  assert.equal(readJson(record).home,f.base);assert.equal(readJson(record).custom,'preserved-private-env');
  assert(!JSON.stringify(readJson(launchRecord).args).includes('preserved-private-env'));
+});
+
+test("pruneBackups keeps the newest snapshot and removes older successful ones", t => {
+	const base = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-prune-backups-"));
+	t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+	const names = ["dsh-1.0.0-1-1", "dsh-1.0.1-2-2", "dsh-1.0.2-3-3"];
+	for (const [index, name] of names.entries()) {
+		const dir = path.join(base, name);
+		fs.mkdirSync(dir);
+		const time = new Date(Date.now() - (names.length - index) * 1000);
+		fs.utimesSync(dir, time, time);
+	}
+	fs.mkdirSync(path.join(base, "unrelated"));
+	assert.equal(pruneBackups(base, { keep: 1 }), 2);
+	assert.deepEqual(fs.readdirSync(base).sort(), ["dsh-1.0.2-3-3", "unrelated"]);
+});
+
+test("pruneJobDirectories keeps recent job folders and protects the current one", t => {
+	const base = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-prune-jobs-"));
+	t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+	const jobs = path.join(base, "jobs");
+	fs.mkdirSync(jobs);
+	for (const name of ["old", "current", "recent"]) fs.mkdirSync(path.join(jobs, name));
+	const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+	fs.utimesSync(path.join(jobs, "old"), old, old);
+	assert.equal(pruneJobDirectories(base, { keep: 1, exclude: ["current"] }), 1);
+	assert.deepEqual(fs.readdirSync(jobs).sort(), ["current", "recent"]);
+});
+
+test("Linux ownerAlive rejects a reused PID with a different starttime fingerprint", { skip: process.platform !== "linux" }, () => {
+	assert.equal(ownerAlive({ pid: 1, fingerprint: "not-the-real-starttime" }), false);
+});
+
+test("root-owned install prefix is rejected before snapshotting without needsRecovery", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async t => {
+	const f = fixture(t);
+	const mode = fs.statSync(f.prefix).mode;
+	fs.chmodSync(f.prefix, 0o555);
+	try {
+		const result = await runUpdateTransaction({ ...f.config, preflight: false, restart: null });
+		assert.equal(result.ok, false);
+		assert.notEqual(result.needsRecovery, true, "权限失败不能把用户锁进恢复流程");
+		assert.match(result.error, /没有写权限/);
+		assert.equal(installed(f), "1.2.3", "原安装未被改动");
+		assert.equal(fs.existsSync(f.config.backupDir), false, "未创建快照");
+	} finally {
+		fs.chmodSync(f.prefix, mode);
+	}
+});
+
+test("recovery clears an interrupted pre-install state without a snapshot", async t => {
+	const f = fixture(t);
+	const { recoverUpdate } = await import("../lib/update-recovery.mjs");
+	writeJsonAtomic(path.join(f.config.directory, "update-state.json"), {
+		id: "1234567890abcdef12345678", kind: "dsh", target: "1.2.4", currentVersion: "1.2.3",
+		inProgress: false, needsRecovery: true, owner: { pid: 2147483647 }
+	});
+	const result = await recoverUpdate(f.config.directory);
+	assert.equal(result.ok, true);
+	assert.equal(result.recovered, true);
+	const state = readUpdateStatus(f.config.directory);
+	assert.equal(state.needsRecovery, false);
+	assert.equal(state.stage, "recovered");
+	const lock = acquireUpdateLock(f.config.directory, "dsh", "1.2.4");
+	releaseUpdateLock(f.config.directory, lock);
 });

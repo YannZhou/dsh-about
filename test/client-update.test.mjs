@@ -9,6 +9,7 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 	const effects = [], states = [], refs = [], intervals = new Map(), listeners = new Map(), storage = new Map();
 	const mountedEffects = new Map(), localStorage = options.storage || new Map();
 	let data = initial, now = 0, calls = 0, stateIndex = 0, refIndex = 0, timerId = 0, component, plugin, dirty = false;
+	const fetched = [];
 	const previousFocus = { isConnected: true, focus() { document.activeElement = this; } };
 	const React = {
 		useState(value) {
@@ -38,6 +39,7 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 		document, Date: class extends Date { static now() { return now; } },
 		sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
 		fetch: async (url) => {
+			fetched.push(String(url));
 			if (url.endsWith("/describe")) return { json: async () => options.describe || { ok: true, platform: options.platform, version: "1.0.0" } };
 			if (url.endsWith("/failure-history")) return { json: async () => options.failureHistory || { ok: true, failures: [] } };
 			// 新增的可按 URL 指定响应的端点（桌面端只读 / Node 兼容性 / 插件自更新回归用）。
@@ -57,7 +59,9 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 	const commitEffects = () => {
 		for (const [index, effect] of effects.entries()) {
 			const source = effect.fn.toString();
-			const selected = (options.mountDescribe && source.includes('fetch(ENDPOINT + "/describe")')) || source.includes('"/update-status"') || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen") || (options.mountReleases && source.includes('"/releases"')) || (options.mountPlugin && source.includes("loadPluginInfo(false)"));
+			// 组件现在等 /describe 落地后才决定 npm/桌面分支；测试默认也挂载 describe，
+			// 避免在「未知态」下断言更新区（真实页面同样会先拿 describe）。
+			const selected = source.includes('fetch(ENDPOINT + "/describe")') || source.includes('"/update-status"') || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen") || (options.mountReleases && source.includes('"/releases"')) || (options.mountPlugin && source.includes("loadPluginInfo(false)"));
 			if (!selected) continue;
 			const previous = mountedEffects.get(index);
 			if (previous && effect.deps?.every((value, i) => Object.is(value, previous.deps?.[i]))) continue;
@@ -75,12 +79,20 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 		key(event) { listeners.get("document:keydown")?.(event); },
 		remount() { cleanup(); states.length = refs.length = 0; render(); commitEffects(); },
 		get calls() { return calls; },
+		get fetched() { return fetched; },
 		async focus() { listeners.get("window:focus")?.(); await new Promise(resolve => setImmediate(resolve)); },
 		async visible() { listeners.get("document:visibilitychange")?.(); await new Promise(resolve => setImmediate(resolve)); },
 		async flush() {
-			await new Promise(resolve => setImmediate(resolve));
-			for (let n = 0; dirty; n++) {
-				assert(n < 10, "effects must settle"); dirty = false; render(); commitEffects();
+			// 组件现在要等 /describe 落地后才启动更新状态轮询；轮询本身是异步的，
+			// 因此 flush 要跨多个 macrotask，直到连续两轮没有新状态再返回。
+			let idle = 0;
+			for (let round = 0; round < 50 && idle < 2; round++) {
+				await new Promise(resolve => setImmediate(resolve));
+				for (let n = 0; dirty; n++) {
+					assert(n < 20, "effects must settle");
+					dirty = false; render(); commitEffects();
+				}
+				idle = dirty ? 0 : idle + 1;
 			}
 		}
 	};
@@ -461,7 +473,7 @@ const desktopDescribe = {
 	}
 };
 
-test("desktop managed: no check/install affordance, management banner shown", async () => {
+test("desktop managed: no check/install affordance, one-line management note only", async () => {
 	const page = mountStatus(undefined, { mountDescribe: true, platform: "win32 x64", describe: desktopDescribe });
 	await page.flush();
 	await page.flush();
@@ -470,10 +482,17 @@ test("desktop managed: no check/install affordance, management banner shown", as
 	assert.equal(findNode(tree, node => node.type === "button" && node.children?.includes("检查更新")), null, "桌面端不渲染检查更新按钮");
 	assert.equal(findNode(tree, node => node.type === "button" && node.children?.includes("选择版本安装")), null, "桌面端不渲染选择版本安装按钮");
 	assert.equal(findNode(tree, node => node.props?.className?.includes("dsh-about-update-line") && JSON.stringify(node).includes("点「检查更新」")), null);
-	assert.match(text, /桌面应用管理/);
-	assert.match(text, /当前 DSH 由 DeepSeek Harness 桌面应用管理，版本随桌面应用更新。请使用主界面左侧栏右下角的更新提示升级；也可以从官网下载安装包覆盖安装。/);
-	assert.match(text, /本页仅展示版本信息与版本更新记录，不提供 DSH 安装操作。/);
-	assert.match(text, /（随桌面应用更新）/);
+	assert.match(text, /检测到当前环境为桌面应用，更新由桌面应用管理/, "作者行下方只有一行说明（与上面各行同款分隔线单开一行）");
+	assert(findNode(tree, node => node.props?.className?.includes("dsh-about-desktop-note")), "桌面端说明行独立成行");
+	assert.match(text, /（随桌面应用更新）/, "版本行仍标注随桌面应用更新");
+	// v2.0.5：整块「桌面应用管理」卡片、页底小字、更新源与历史失败诊断都不再出现。
+	assert.equal(findNode(tree, node => node.props?.className?.includes("dsh-about-desktop-managed")), null, "不再渲染桌面应用管理卡片");
+	assert.doesNotMatch(text, /本页仅展示版本信息与版本更新记录，不提供 DSH 安装操作/);
+	assert.doesNotMatch(text, /请使用主界面左侧栏右下角的更新提示升级；也可以从官网下载安装包覆盖安装。/);
+	assert.equal(findNode(tree, node => node.props?.className?.includes("dsh-about-source")), null, "桌面端不渲染更新源分区");
+	assert.doesNotMatch(text, /"更新源"/);
+	assert.equal(findNode(tree, node => node.props?.className?.includes("dsh-about-bang")), null, "桌面端不渲染报错历史入口");
+	assert.equal(findNode(tree, node => node.props?.className?.includes("dsh-about-update")), null, "桌面端不渲染整块更新区");
 	page.cleanup();
 });
 
@@ -506,8 +525,37 @@ test("npm mode still renders the check-update button and no desktop banner (regr
 	await page.flush();
 	const tree = page.render();
 	assert(findNode(tree, node => node.type === "button" && node.children?.includes("检查更新")), "普通 npm 安装保持原有一键更新入口");
+	assert(findNode(tree, node => node.props?.className?.includes("dsh-about-source")), "普通 npm 安装仍保留更新源分区");
 	assert.doesNotMatch(JSON.stringify(tree), /桌面应用管理/);
 	assert.doesNotMatch(JSON.stringify(tree), /随桌面应用更新/);
+	page.cleanup();
+});
+
+test("unknown describe state renders neither npm update UI nor desktop note", async () => {
+	const page = mountStatus(undefined, { describe: desktopDescribe });
+	const before = JSON.stringify(page.render());
+	assert.doesNotMatch(before, /检查更新/);
+	assert.doesNotMatch(before, /dsh-about-source/);
+	assert.doesNotMatch(before, /dsh-about-desktop-note/);
+	page.cleanup();
+});
+
+test("desktop managed: no npm-only requests and no sourceHint pointing at removed source", async () => {
+	const page = mountStatus(undefined, {
+		mountDescribe: true,
+		mountPlugin: true,
+		describe: desktopDescribe,
+		pluginInfo: { ok: false, error: "fetch failed", version: "2.0.5", sourceHint: "当前更新源不可达，可在上方「更新源」处切换后重试" }
+	});
+	await page.flush();
+	const requested = page.fetched.filter((url) => url.startsWith("/dsh-about/"));
+	assert.equal(requested.filter((url) => url.endsWith("/failure-history")).length, 0, "桌面端不拉报错历史");
+	assert.equal(requested.filter((url) => url.endsWith("/source")).length, 0, "桌面端不拉更新源");
+	assert.equal(requested.filter((url) => url.endsWith("/compatibility")).length, 0, "桌面端不拉兼容性扫描");
+	assert.equal(requested.filter((url) => url.endsWith("/update-status")).length, 0, "桌面端不轮询更新任务");
+	const tree = JSON.stringify(page.render());
+	assert.doesNotMatch(tree, /更新源/);
+	assert.doesNotMatch(tree, /dsh-about-source/);
 	page.cleanup();
 });
 
@@ -580,19 +628,29 @@ test("npm mode picker disables versions whose Node range excludes the current No
 	page.cleanup();
 });
 
-test("desktop managed: historical failure diagnostics still render, without install actions", async () => {
+test("desktop managed: historical failure diagnostics are not rendered at all", async () => {
+	// v2.0.5：桌面端「关于」页只承担版本展示，报错历史（含历史失败诊断）整块移除。
 	const page = mountStatus({
 		ok: true, stage: "installed", inProgress: false,
 		lastFailure: {
 			id: "desktop-history", kind: "dsh", target: "0.2.3-alpha.1", stage: "preflight",
 			summary: "fixture desktop history", rolledBack: false, checks: []
 		}
-	}, { mountDescribe: true, describe: desktopDescribe });
+	}, {
+		mountDescribe: true,
+		describe: desktopDescribe,
+		failureHistory: {
+			ok: true,
+			failures: [{ id: "history-entry", kind: "dsh", target: "0.2.3-alpha.1", stage: "preflight", summary: "fixture history entry", checks: [] }]
+		}
+	});
 	await page.flush();
 	await page.flush();
 	const tree = page.render();
-	assert(findNode(tree, node => node.type === "details" && JSON.stringify(node).includes("上次更新失败")));
-	assert.match(JSON.stringify(tree), /fixture desktop history/);
+	assert.equal(findNode(tree, node => node.type === "details" && JSON.stringify(node).includes("上次更新失败")), null, "桌面端不渲染最近一次失败卡片");
+	assert.doesNotMatch(JSON.stringify(tree), /fixture desktop history/);
+	assert.doesNotMatch(JSON.stringify(tree), /fixture history entry/);
+	assert.equal(findNode(tree, node => node.props?.className?.includes("dsh-about-history")), null);
 	assert.equal(findNode(tree, node => node.type === "button" && node.children?.includes("检查更新")), null);
 	page.cleanup();
 });

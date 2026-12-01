@@ -81,7 +81,7 @@
 | `background-launch.mjs` / `background-entry.mjs` | 脱离宿主派发和安全传递环境 |
 | `update-state.mjs` / `update-recovery.mjs` | 文件锁、任务所有者与异常恢复 |
 
-Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超时必须确认其 `KillMode=control-group` 单元已停止后才回滚。敏感环境以 `0600` 临时文件传递。正式安装中断时保留已有快照并阻止新安装，使用 `node scripts/recover-update.mjs` 显式恢复。预检中断时依旧可以重新发起更新。
+Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超时必须确认其 `KillMode=control-group` 单元已停止后才回滚。敏感环境以 `0600` 临时文件传递。正式安装中断时保留已有快照并阻止新安装，使用 `node scripts/recover-update.mjs` 显式恢复。成功更新只保留最近一份快照，任务结束与宿主启动时自动清理更早的备份和过期 `jobs/` 目录。预检中断或正式安装前的权限失败可直接解除阻塞，不会把用户锁进 `needsRecovery`。
 
 
 启动器成功且看护确认初始化后，宿主才会退出。更新成功后，dsh web 的自动重启委托给包内的一次性看护 `dsh-watchdog once`：等宿主退出 → 等 3 秒 → 优先 `systemctl --user start dsh-web`，systemd 不可用才退回落 `dsh web --no-open` → 端口就绪后看护自动退出、零常驻。决策日志在 `$DSH_HOME/dsh-watchdog.log`。
@@ -108,7 +108,7 @@ Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超�
 
 - `POST /dsh-about/update` 直接 `409 desktop-managed`（不再进入预检/安装），`GET /dsh-about/versions` 返回空列表，避免旧客户端或手调 API 触发对只读 `app.asar` 的写入与不可恢复的回滚；
 - `POST /dsh-about/check` 只按官方 RC 通道（npm `latest/next`）判断是否有更新，alpha 等开发者预览版仅作为 `preview` 详情返回——官方桌面端跟随 RC、不安装预览版；
-- 客户端「关于」变为只读展示：显示当前版本（随桌面应用更新）与版本更新记录，隐藏「检查更新 / 选择版本安装」，提示使用桌面应用自身入口（主界面左侧栏右下角的更新提示）或手动下载安装包；
+- 客户端「关于」变为只读展示：显示当前版本（随桌面应用更新）与版本更新记录，隐藏「检查更新 / 选择版本安装」；整块更新区（含更新源下拉、报错历史入口、历史失败诊断）都不渲染，也不再显示「桌面应用管理」卡片与页底小字，只在「作者」行下方保留一行说明（与上方各行同款分隔线单开一行、蓝字，引导文案放悬停提示）；
 - 插件自更新（`dsh plugin add`）仍可用（profile 可写、内置 pnpm/dsh CLI），但**不自动重启桌面应用**，返回 `restartRequired:true` 并提示退出并重新打开 DeepSeek Harness。
 
 `resolveInstallContext()` 额外拒绝 `*.asar` 内的包根，作为预检修复后仍可能触发写入的第二道防线。普通 npm/Node 宿主（含 Linux）`managed=false`，原有行为不变。

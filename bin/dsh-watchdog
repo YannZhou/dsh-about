@@ -33,6 +33,10 @@ set -u
 
 # ----------------------------- 可调参数（环境变量可覆盖） --------------------
 PORT="${DSH_WATCH_PORT:-3080}"                  # 检测的端口
+HOST="${DSH_WATCH_HOST:-127.0.0.1}"              # 宿主实际绑定地址（0.0.0.0/:: 会归一）
+START_CWD="${DSH_WATCH_CWD:-${HOME:-/tmp}}"     # 更新后裸拉起的工作目录
+case "$HOST" in 0.0.0.0|"") HOST="127.0.0.1" ;; "::"|"[::]") HOST="::1" ;; esac
+URL_HOST="$HOST"; case "$HOST" in *:*) URL_HOST="[$HOST]" ;; esac
 UNIT="${DSH_WATCH_UNIT:-dsh-web}"               # systemd 用户服务名
 COUNTDOWN="${DSH_WATCH_COUNTDOWN:-3}"           # 检测到关闭后的等待秒数
 POLL="${DSH_WATCH_POLL:-2}"                     # 主轮询间隔（秒）
@@ -64,11 +68,11 @@ DSH_BIN="$(command -v dsh 2>/dev/null || true)"
 port_up() {
   local code
   if [ -n "$CURL" ]; then
-    code="$(curl -sk -o /dev/null --max-time 2 -w '%{http_code}' "http://127.0.0.1:${PORT}/" 2>/dev/null)"
+    code="$(curl -sk -o /dev/null --max-time 2 -w '%{http_code}' "http://${URL_HOST}:${PORT}/" 2>/dev/null)"
     [ "$code" != "000" ] && return 0
     return 1
   fi
-  timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/${PORT}" 2>/dev/null && return 0
+  timeout 2 bash -c "exec 3<>/dev/tcp/${HOST}/${PORT}" 2>/dev/null && return 0
   return 1
 }
 
@@ -121,13 +125,13 @@ start_service() {
         log info "raw launch via systemd-run (unit=$raw_unit)"
         systemd-run --user --collect --unit="$raw_unit" \
           --setenv=PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}" \
-          /usr/bin/bash -c "cd \"$HOME\" && exec $START_CMD" \
+          /usr/bin/bash -c "cd \"$START_CWD\" && exec $START_CMD" \
           >>"$HOME/.dsh/dsh-web.log" 2>&1 &
         return 0
       fi
       # setsid --fork + exec：新会话、无残留包装进程；bash -c 而非 -l，避开登录 profile 副作用
       log info "raw launch: $START_CMD"
-      setsid --fork bash -c "cd \"$HOME\" && exec $START_CMD" >>"$HOME/.dsh/dsh-web.log" 2>&1 &
+      setsid --fork bash -c "cd \"$START_CWD\" && exec $START_CMD" >>"$HOME/.dsh/dsh-web.log" 2>&1 &
       log info "raw launch issued (detached session)"
       return 0
       ;;

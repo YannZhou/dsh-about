@@ -74,7 +74,9 @@ test("desktopRuntimeInfo only treats Electron + desktop/as a-suppressed signals 
 	// 本版本 profileContext 没有 name，只暴露打包应用注入的 packageManager：
 	// 它本身就是「自带运行时」的信号，必须能单独把打包桌面端判出来。
 	const packagedCtx = { get: () => ({ packageManager: { command: "C:\\app\\DeepSeek Harness.exe", args: ["pnpm.mjs"], env: {} } }) };
-	assert.equal(mod.desktopRuntimeInfo(packagedCtx, { electron: "44.7.0" }).managed, true);
+	const packaged = mod.desktopRuntimeInfo(packagedCtx, { electron: "44.7.0" });
+	assert.equal(packaged.managed, true);
+	assert.equal(packaged.packageManager.command, "C:\\app\\DeepSeek Harness.exe", "desktop carrier 的 pnpm 运行时必须下发给插件自更新");
 	assert.equal(mod.desktopRuntimeInfo({ get: () => undefined }, { electron: undefined }).managed, false);
 });
 

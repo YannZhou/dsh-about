@@ -1,6 +1,6 @@
 {
   "name": "dsh-about",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "description": "DeepSeek Harness 设置中心「关于」分区：DeepSeek 图标 + 版本信息 + 检查更新（可选 npm 源：官方/npmmirror/本地配置，下拉式源选择，点击逐源测延迟，开合动画）+ 一键更新与自动重启 + GitHub 版本更新记录",
   "type": "module",
   "main": "lib/index.js",
@@ -55,7 +55,7 @@
     "client": {
       "platform": "web",
       "inject": [
-        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-slots",
         "@deepseek-ai/dsh-client-locale"
       ]
     }

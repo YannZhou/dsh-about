@@ -5,8 +5,9 @@
 import { rmSync, existsSync, readdirSync, lstatSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { secureBackup } from "../lib/secure-file.mjs";
+import { secureBackup, writeSecretFile } from "../lib/secure-file.mjs";
 import { readUpdateStatus, ownerAlive } from "../lib/update-state.mjs";
+import { spawnSync } from "node:child_process";
 
 const home = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
 const targets = [
@@ -60,11 +61,21 @@ const stillDeclared = [...profiles.map((dir) => path.join(dir, "package.json")),
 const directory = path.join(home, "dsh-about");
 const status = readUpdateStatus(directory);
 const activeWatchdog = [".dsh-watchdog.lock", ".dsh-watchdog-once.lock"].some((name) => {
+	const file = path.join(home, name);
 	try {
-		const text = readFileSync(path.join(home, name), "utf8").trim();
-		const holder = /^\d+$/.test(text) ? { pid: Number(text) } : JSON.parse(text).owner;
-		return ownerAlive(holder);
-	} catch { return existsSync(path.join(home, name)); }
+		const text = readFileSync(file, "utf8").trim();
+		if (text !== "") {
+			const holder = /^\d+$/.test(text) ? { pid: Number(text) } : JSON.parse(text).owner;
+			return ownerAlive(holder);
+		}
+		// bash 看护的 flock 锁文件内容为空：用 flock 试锁判断是否仍被持有；
+		// 不能因为「文件存在」就永远阻塞卸载清理。
+		if (process.platform !== "win32") {
+			const probe = spawnSync("flock", ["-n", file, "true"], { timeout: 1500, windowsHide: true });
+			return probe.error !== undefined || probe.status !== 0;
+		}
+		return true;
+	} catch { return existsSync(file); }
 });
 const activeTask = status.inProgress || status.needsRecovery || existsSync(path.join(directory, "update.lock")) || activeWatchdog;
 if (stillDeclared || activeTask) {
@@ -201,7 +212,7 @@ function cleanAllowScriptsEntries() {
 	try {
 		const backup = `${rcPath}.dsh-about-uninstall.bak-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}`;
 		secureBackup(backup, raw);
-		writeFileSync(rcPath, next, "utf8");
+		writeSecretFile(rcPath, next);
 		return 1;
 	} catch {
 		return 0;
