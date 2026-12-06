@@ -54,7 +54,7 @@ flowchart TD
 flowchart LR
   P["npm 包 dsh-about"] --> Q["dsh plugin --profile web add dsh-about"]
   Q --> R["pnpm 写入<br/>$DSH_HOME/profiles/web/node_modules/dsh-about"]
-  R --> S["profile/package.json<br/>dependencies: dsh-about ^2.0.5<br/>dsh.profile.bundles += dsh-about"]
+  R --> S["profile/package.json<br/>dependencies: dsh-about ^2.0.6<br/>dsh.profile.bundles += dsh-about"]
   S --> T["dsh 启动时按 bundles 顺序<br/>叠加每个包的 cordis.patch.yml"]
   T --> U["cordis.patch.yml 的 insert 层<br/>挂载插件行 id/name = dsh-about"]
   U --> V["客户端启动图：<br/>包内 dsh.client 清单 + exports['./client']<br/>→ 前端拿到 lib/client.js"]

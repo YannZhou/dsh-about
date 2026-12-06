@@ -9,7 +9,7 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 	const effects = [], states = [], refs = [], intervals = new Map(), listeners = new Map(), storage = new Map();
 	const mountedEffects = new Map(), localStorage = options.storage || new Map();
 	let data = initial, now = 0, calls = 0, stateIndex = 0, refIndex = 0, timerId = 0, component, plugin, dirty = false;
-	const fetched = [];
+	const fetched = [], requests = [];
 	const previousFocus = { isConnected: true, focus() { document.activeElement = this; } };
 	const React = {
 		useState(value) {
@@ -38,8 +38,9 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 		navigator: { platform: options.browserPlatform || "Win32", clipboard: options.clipboard },
 		document, Date: class extends Date { static now() { return now; } },
 		sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
-		fetch: async (url) => {
+		fetch: async (url, init) => {
 			fetched.push(String(url));
+			requests.push({ url: String(url), init: init ?? null });
 			if (url.endsWith("/describe")) return { json: async () => options.describe || { ok: true, platform: options.platform, version: "1.0.0" } };
 			if (url.endsWith("/failure-history")) return { json: async () => options.failureHistory || { ok: true, failures: [] } };
 			// 新增的可按 URL 指定响应的端点（桌面端只读 / Node 兼容性 / 插件自更新回归用）。
@@ -80,6 +81,7 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 		remount() { cleanup(); states.length = refs.length = 0; render(); commitEffects(); },
 		get calls() { return calls; },
 		get fetched() { return fetched; },
+		get requests() { return requests; },
 		async focus() { listeners.get("window:focus")?.(); await new Promise(resolve => setImmediate(resolve)); },
 		async visible() { listeners.get("document:visibilitychange")?.(); await new Promise(resolve => setImmediate(resolve)); },
 		async flush() {
@@ -625,6 +627,36 @@ test("npm mode picker disables versions whose Node range excludes the current No
 	const installButton = findNode(page.render(), node => node.type === "button" && node.children?.includes("安装所选版本"));
 	assert(installButton);
 	assert.equal(Boolean(installButton.props.disabled), false, "选中兼容版本时安装按钮可用");
+	page.cleanup();
+});
+
+test("检查更新请求带 JSON content-type（Windows npm 宿主同样适用；v2.0.5 的 415 回归）", async () => {
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		// 浏览器半体与 window.navigator.platform / describe.platform 都无关：
+		// Windows 上以 npm/Node 方式运行 dsh（desktop.managed=false）走的是同一条
+		// npmMode 分支、同一份 fetch，所以这里用 win32 口径把 Windows 场景一并钉住。
+		browserPlatform: "Win32",
+		describe: { ok: true, platform: "win32 x64", version: "2.0.5" },
+		check: {
+			ok: true, current: "2.0.5", latest: "2.0.5", next: null, newest: "2.0.5",
+			newestKind: "latest", updateAvailable: false, desktopManaged: false, github: null
+		}
+	});
+	await page.flush();
+	const checkButton = findNode(page.render(), node => node.type === "button" && node.children?.includes("检查更新"));
+	assert(checkButton, "npm 安装应渲染检查更新按钮");
+	await checkButton.props.onClick();
+	await page.flush();
+	const request = page.requests.find(entry => entry.url.endsWith("/check"));
+	assert(request, "点击检查更新应发出 POST /dsh-about/check");
+	assert.equal(request.init?.method, "POST");
+	const headers = request.init?.headers || {};
+	const contentType = String(headers["Content-Type"] ?? headers["content-type"] ?? "");
+	// 宿主与 /update 同级用 startsWith("application/json") 判定；缺头会被 415
+	// 「仅接受 application/json 请求」直接拒绝（v2.0.5 加了防护却漏改客户端）。
+	assert.match(contentType.toLowerCase(), /^application\/json/);
+	assert.doesNotThrow(() => JSON.parse(request.init.body), "JSON 头必须配 JSON 请求体");
 	page.cleanup();
 });
 
