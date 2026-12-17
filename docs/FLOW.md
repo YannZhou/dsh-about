@@ -54,7 +54,7 @@ flowchart TD
 flowchart LR
   P["npm 包 dsh-about"] --> Q["dsh plugin --profile web add dsh-about"]
   Q --> R["pnpm 写入<br/>$DSH_HOME/profiles/web/node_modules/dsh-about"]
-  R --> S["profile/package.json<br/>dependencies: dsh-about ^2.0.6<br/>dsh.profile.bundles += dsh-about"]
+  R --> S["profile/package.json<br/>dependencies: dsh-about ^2.0.7<br/>dsh.profile.bundles += dsh-about"]
   S --> T["dsh 启动时按 bundles 顺序<br/>叠加每个包的 cordis.patch.yml"]
   T --> U["cordis.patch.yml 的 insert 层<br/>挂载插件行 id/name = dsh-about"]
   U --> V["客户端启动图：<br/>包内 dsh.client 清单 + exports['./client']<br/>→ 前端拿到 lib/client.js"]
@@ -121,7 +121,7 @@ flowchart TD
   M --> R4["/plugin → pluginHasUpdate（驱动「关于」导航红点）"]
   M --> R5["/source /auth /compatibility（各自独立刷新）"]
   R1 --> V{"desktopManaged ?"}
-  V -- "true" --> V1["只读渲染：无更新区、无更新源、无报错历史<br/>作者行下方一行蓝字说明"]
+  V -- "true" --> V1["只读渲染：无更新区、无更新源、无报错历史<br/>版本信息行下方一行蓝字说明"]
   V -- "false" --> V2["完整渲染：更新源下拉、检查更新、报错历史入口"]
 ```
 
@@ -295,7 +295,7 @@ flowchart TD
 ```mermaid
 flowchart TD
   A["更新结束（ok=false 或回滚）"] --> B["update-state.json 落盘：<br/>stage / checks / 脱敏输出 / 修复建议"]
-  B --> C["recordUpdateFailure → failures/*.json<br/>（不删除，最多展示 20 条）"]
+  B --> C["recordUpdateFailure → jobs/<id>/failure.json<br/>（永久保留，最多展示 20 条）"]
   C --> D["/update-status 返回 lastFailure"]
   C --> E["/failure-history 返回全部记录"]
   D --> F{"目标版本 <= 当前已装版本?"}
@@ -312,7 +312,7 @@ flowchart TD
 
 | 防护 | 规则 |
 |---|---|
-| 回环限制 | 所有 `/dsh-about/*` 路由只接受 `localhost` / `[::1]` / `127.x`（防 DNS 重绑定） |
+| 回环限制 | 所有 `/dsh-about/*` 路由同时要求 socket 对端地址与 `Host` 头为 `localhost` / `[::1]` / `127.x`（防 DNS 重绑定）；远程访问或反代公网域名会被拒绝 |
 | 跨站 GET | `Sec-Fetch-Site: cross-site` 直接 403（防 `<img>` / `<script>` 放大出站请求） |
 | 跨站 POST | `Origin` 必须是回环来源 + `Content-Type: application/json`（跨站 form 无法伪造 JSON 预检） |
 | 请求体 | 64 KiB 上限 + 30s 读取超时（避免慢客户端拖住互斥） |
@@ -332,7 +332,7 @@ flowchart TD
 | `releases-cache.json` | 版本更新记录 + 当日已拉取/已尝试标记 |
 | `update-state.json` | 最近一次更新任务状态（阶段、结果、诊断） |
 | `update.lock` | 跨进程互斥与任务主人 |
-| `failures/*.json` | 历次失败诊断（不删除，展示上限 20 条） |
+| `jobs/<id>/failure.json` | 历次失败诊断（永久保留，展示上限 20 条） |
 | `jobs/<id>/` | 一次更新任务：`runtime/` 事务脚本、`config.json`、`ready.json`、`commit.json`、`preflight-*/` 临时安装目录 |
 | `update.log` | 阶段流水（便于排查） |
 | `watchdog-ready.json` 等 | 看护启动确认（一次性，用后即弃） |

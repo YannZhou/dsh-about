@@ -260,7 +260,9 @@ public static class DshWindowsJobRunner
             else
             {
                 uint exitCode;
-                if (!GetExitCodeProcess(process.hProcess, out exitCode) || exitCode == STILL_ACTIVE) return Failure("GetExitCodeProcess");
+                // WaitForSingleObject 已确认进程退出；此时退出码恰好等于
+                // STILL_ACTIVE(259) 也是合法的真实退出码，不能据此判失败。
+                if (!GetExitCodeProcess(process.hProcess, out exitCode)) return Failure("GetExitCodeProcess");
                 commandExitCode = unchecked((int)exitCode);
                 // A normally exiting launcher can leave detached writers behind.
                 if (!TerminateJobObject(job, 0)) return Failure("TerminateJobObject(normal-exit)");

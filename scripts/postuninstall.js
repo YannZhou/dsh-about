@@ -1,12 +1,15 @@
-// dsh-about 卸载清理钩子（package.json "scripts".postuninstall）：
-// 由 `dsh plugin --profile <name> remove dsh-about` 触发（pnpm remove 执行生命周期脚本）。
+// dsh-about 运行期数据清理入口（package.json "scripts".postuninstall 与
+// scripts/uninstall.mjs / uninstall.sh 共用）。
+// 注意：当前 npm 7+ 与 pnpm 不会再执行依赖包的 postuninstall 生命周期，
+// `dsh plugin remove` 只是把参数转发给 pnpm，因此正常卸载后需要手动执行
+// `node scripts/uninstall.mjs`（Windows）或 `bash scripts/uninstall.sh`（POSIX）才能真正清理。
 // 职责：无人使用且无活动/恢复任务时清理插件运行期数据；保留共享使用的数据。
 // 本脚本只清理 dsh-about / dsh-watchdog 明确写入的路径，绝不越界删除用户数据。
 import { rmSync, existsSync, readdirSync, lstatSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { secureBackup, writeSecretFile } from "../lib/secure-file.mjs";
-import { readUpdateStatus, ownerAlive } from "../lib/update-state.mjs";
+import { readUpdateStatus, ownerAlive, readJson } from "../lib/update-state.mjs";
 import { spawnSync } from "node:child_process";
 
 const home = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
@@ -15,7 +18,9 @@ const targets = [
 	path.join(home, "dsh-about-restart.log"), // 旧版内嵌看护遗留日志
 	path.join(home, "dsh-watchdog.log"), // once 一次性看护决策日志
 	path.join(home, ".dsh-watchdog.lock"), // 常驻看护单实例锁（如有）
-	path.join(home, ".dsh-watchdog-once.lock") // once 锁（如有）
+	path.join(home, ".dsh-watchdog-once.lock"), // once 锁（如有）
+	path.join(home, ".dsh-watchdog-once.lock.guard"), // once 内核锁 guard（如有）
+	path.join(home, ".dsh-watchdog.lock.guard") // 常驻看护 guard（如有）
 ];
 
 let cleaned = 0;
@@ -60,7 +65,17 @@ const sharedManifests = [path.join(home, "package.json"), path.join(profilesRoot
 const stillDeclared = [...profiles.map((dir) => path.join(dir, "package.json")), ...sharedManifests].some(manifestDeclares);
 const directory = path.join(home, "dsh-about");
 const status = readUpdateStatus(directory);
-const activeWatchdog = [".dsh-watchdog.lock", ".dsh-watchdog-once.lock"].some((name) => {
+const updateLockFile = path.join(directory, "update.lock");
+let liveUpdateLock = false;
+if (existsSync(updateLockFile)) {
+	try {
+		const lock = readJson(updateLockFile);
+		liveUpdateLock = Date.now() - statSync(updateLockFile).mtimeMs < 20000 || Boolean(lock && ownerAlive(lock.owner));
+	} catch {
+		liveUpdateLock = true;
+	}
+}
+const activeWatchdog = [".dsh-watchdog.lock", ".dsh-watchdog-once.lock", ".dsh-watchdog-once.lock.guard", ".dsh-watchdog.lock.guard"].some((name) => {
 	const file = path.join(home, name);
 	try {
 		const text = readFileSync(file, "utf8").trim();
@@ -77,7 +92,7 @@ const activeWatchdog = [".dsh-watchdog.lock", ".dsh-watchdog-once.lock"].some((n
 		return true;
 	} catch { return existsSync(file); }
 });
-const activeTask = status.inProgress || status.needsRecovery || existsSync(path.join(directory, "update.lock")) || activeWatchdog;
+const activeTask = status.inProgress || status.needsRecovery || liveUpdateLock || activeWatchdog;
 if (stillDeclared || activeTask) {
 	process.stdout.write("[dsh-about] 保留共享数据（仍有 profile 声明、更新待恢复或看护正在运行）。\n");
 } else {
@@ -88,11 +103,21 @@ if (stillDeclared || activeTask) {
 				cleaned += 1;
 				process.stdout.write(`[dsh-about] 已清理残留: ${target}\n`);
 			}
-		} catch (error) {
-			process.stdout.write(`[dsh-about] 清理 ${target} 失败(已忽略): ${String(error.message)}\n`);
+			} catch (error) {
+				process.stdout.write(`[dsh-about] 清理 ${target} 失败(已忽略): ${String(error.message)}\n`);
+			}
 		}
+		// 看护在异常路径下可能留下含完整环境变量的 systemd-run 载荷文件。
+		try {
+			for (const name of readdirSync(home)) {
+				if (!/^\.dsh-watchdog-launch-.+\.(?:json|sh)$/.test(name)) continue;
+				const file = path.join(home, name);
+				rmSync(file, { force: true });
+				cleaned += 1;
+				process.stdout.write(`[dsh-about] 已清理残留: ${file}\n`);
+			}
+		} catch { /* 目录不存在或不可读时跳过 */ }
 	}
-}
 
 
 function removeIfUnused(entityDir, describe) {

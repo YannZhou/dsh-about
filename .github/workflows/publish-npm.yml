@@ -24,6 +24,7 @@ on:
 
 permissions:
   contents: write # 建 GitHub Release 需要
+  id-token: write # npm provenance / Trusted Publishing 需要 OIDC token
 
 concurrency:
   group: publish-${{ github.ref }}
@@ -31,6 +32,7 @@ concurrency:
 
 jobs:
   publish:
+    timeout-minutes: 40
     runs-on: ubuntu-latest
     steps:
       - name: 取出被发布的提交
@@ -48,9 +50,16 @@ jobs:
       # 每个版本必须有 docs/versions/v<版本>.md。不合规就红叉，绝不静默发错版本。
       - name: 校验 tag / 版本 / 版本文档
         id: ver
+        env:
+          TAG_INPUT: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          TAG="$TAG_INPUT"
+          # Tag names can contain shell metacharacters; validate before use.
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::非法 tag：$TAG（必须是 v<semver>）"
+            exit 1
+          fi
           VERSION="${TAG#v}"
           PKG="$(node -p "require('./package.json').version")"
           echo "tag=$TAG  package.json=$PKG"
@@ -104,7 +113,7 @@ jobs:
         if: steps.check.outputs.already == 'false'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --registry=https://registry.npmjs.org
+        run: npm publish --provenance --registry=https://registry.npmjs.org
 
       # 回读确认：以 npm 上真实存在的版本为准，不信 exit code。
       # 注意 npm 发布后会「being processed」几分钟才在 registry 可见，单次查询必假红，必须轮询。
@@ -132,9 +141,10 @@ jobs:
         if: always() && (steps.check.outputs.already == 'true' || steps.publish.outcome == 'success')
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          TAG="$TAG_INPUT"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::notice::Release $TAG 已存在，跳过"
             exit 0

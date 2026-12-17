@@ -30,6 +30,11 @@ test.beforeEach(async () => {
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({})
 	});
+	await request(host.port, "/dsh-about/auth", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ token: "" })
+	});
 	fs.rmSync(AUTH_FILE, { force: true });
 	delete process.env.DSH_ABOUT_GITHUB_CLIENT_ID;
 });

@@ -37,7 +37,7 @@
 
 **一次性配置**（换 token 时重做）：仓库 Settings → Secrets and variables → Actions → New repository secret，
 名字 `NPM_TOKEN`，值是 npm 网页生成的 **Granular Access Token**（Read and write、勾 Bypass 2FA、包权限
-覆盖 `dsh-about`；若 granular token 无法选中未 scoped 包，改用 All packages 或 npm Trusted Publishing）。
+覆盖 `dsh-about`；若 granular token 无法选中未 scoped 包，改用 All packages。当前 workflow 用 `NPM_TOKEN` 发布并启用 `--provenance`；要改为 npm Trusted Publishing，需移除 workflow 中的 `NODE_AUTH_TOKEN` 并按 npm 控制台配置发布者）。
 也可以在本地跑 `gh secret set NPM_TOKEN`（交互式粘贴，不进聊天记录）。
 没配这个 secret 时 CI 会在发布步骤失败，本地手工 `npm publish` 仍可作为兜底。
 
@@ -55,7 +55,7 @@
 ## 发布前检查
 
 - 工作区干净：无未跟踪文件、无 `.bak` / `.orig` / `.rej` 残留。
-- 改动的 JS 逐个 `node --check lib/index.js lib/client.js` 通过。
+- 改动的 JS 逐个语法检查通过：`npm run check`（或分别 `node --check lib/index.js`、`node --check lib/client.js`）。
 - 新增的纯函数保持 `export`，可直接 `import` 冒烟（本仓库惯例：`npmMajorVersion` / `dshCliEntry` /
   `verifyDshInstall` / `runUpdate` / `getPluginInfo` 等）。
 - 宿主路由改动后重启 `systemctl --user restart dsh-web.service`，再逐个回环 `curl` 验证；

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "About",
+    "description": "Settings About section: show DSH and plugin versions, check for updates through official or mirror npm sources, install DSH updates with isolated preflight, snapshot, verification and rollback, and read GitHub release notes."
+  }
+}

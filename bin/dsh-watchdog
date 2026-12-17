@@ -32,31 +32,39 @@
 set -u
 
 # ----------------------------- 可调参数（环境变量可覆盖） --------------------
+BASE_HOME="${DSH_HOME:-${HOME:-}/.dsh}"
 PORT="${DSH_WATCH_PORT:-3080}"                  # 检测的端口
 HOST="${DSH_WATCH_HOST:-127.0.0.1}"              # 宿主实际绑定地址（0.0.0.0/:: 会归一）
 START_CWD="${DSH_WATCH_CWD:-${HOME:-/tmp}}"     # 更新后裸拉起的工作目录
 case "$HOST" in 0.0.0.0|"") HOST="127.0.0.1" ;; "::"|"[::]") HOST="::1" ;; esac
 URL_HOST="$HOST"; case "$HOST" in *:*) URL_HOST="[$HOST]" ;; esac
-UNIT="${DSH_WATCH_UNIT:-dsh-web}"               # systemd 用户服务名
+UNIT="${DSH_WATCH_UNIT:-${DSH_ABOUT_WATCH_UNIT:-}}" # 空字符串时按宿主 cgroup 推导，默认 dsh-web
 COUNTDOWN="${DSH_WATCH_COUNTDOWN:-3}"           # 检测到关闭后的等待秒数
 POLL="${DSH_WATCH_POLL:-2}"                     # 主轮询间隔（秒）
 STABLE_WINDOW="${DSH_WATCH_STABLE_WINDOW:-30}"  # 稳定窗口（秒）
 START_TIMEOUT="${DSH_WATCH_START_TIMEOUT:-45}"  # 拉起后等待就绪的最长时间（秒）
-LOG="${DSH_WATCH_LOG:-${HOME:-}/.dsh/dsh-watchdog.log}"
-LOCKFILE="${DSH_WATCH_LOCK:-${HOME:-}/.dsh/.dsh-watchdog.lock}"
+LOG="${DSH_WATCH_LOG:-$BASE_HOME/dsh-watchdog.log}"
+LOCKFILE="${DSH_WATCH_LOCK:-$BASE_HOME/.dsh-watchdog.lock}"
 NO_SYSTEMD="${DSH_WATCH_NO_SYSTEMD:-0}"         # 1=完全跳过 systemd，直接裸命令
 START_CMD="${DSH_WATCH_START_CMD:-}"            # 裸命令启动串（默认解析 dsh 路径）
 BACKOFFS=(3 5 10 20 40 60 120 300)
 
 LOG_DIR="$(dirname "$LOG")"
 [ -d "$LOG_DIR" ] || mkdir -p "$LOG_DIR" 2>/dev/null
-[ -d "${HOME:-}/.dsh" ] || mkdir -p "${HOME:-}/.dsh" 2>/dev/null
+[ -d "$BASE_HOME" ] || mkdir -p "$BASE_HOME" 2>/dev/null
+chmod 600 "$LOG" 2>/dev/null || true
+find "$BASE_HOME" -maxdepth 1 -type f -name '.dsh-watchdog-launch-*.sh' -mmin +60 -delete 2>/dev/null || true
 
-log() { printf '%s [%s] %s\n' "$(date '+%F %T')" "$1" "$2" >>"$LOG"; }
+log() {
+  local safe
+  safe="$(printf '%s' "$2" | sed -E 's/((token|secret|password|passwd|api[-_]?key)[[:space:]]*[=:][[:space:]]*)[^[:space:]&;,]+/\1[已隐藏]/gi' | cut -c1-4000)"
+  printf '%s [%s] %s\n' "$(date '+%F %T')" "$1" "$safe" >>"$LOG"
+}
 
 # ----------------------------- 依赖解析 --------------------------------------
 CURL="$(command -v curl 2>/dev/null || true)"
 SYSTEMCTL="$(command -v systemctl 2>/dev/null || true)"
+TIMEOUT_BIN="$(command -v timeout 2>/dev/null || true)"
 DSH_BIN="$(command -v dsh 2>/dev/null || true)"
 [ -n "$DSH_BIN" ] || DSH_BIN="${HOME:-}/.npm-global/bin/dsh"
 [ -n "$START_CMD" ] || START_CMD="${DSH_WATCH_RAW_CMD:-}"
@@ -64,15 +72,28 @@ DSH_BIN="$(command -v dsh 2>/dev/null || true)"
 [ -x "$DSH_BIN" ] || log warn "dsh binary not found/executable: $DSH_BIN"
 
 # ----------------------------- 健康检查 --------------------------------------
-# 端口可用（任何 HTTP 响应都算“在线”，包括 4xx/5xx）；无 curl 时退回 TCP 探测。
+# 只有收到合法的 DSH HTTP 响应（2xx/3xx/401/403）才算在线；5xx/404/代理错误页
+# 不算就绪。curl 不可用时用 bash /dev/tcp 读回 HTTP 状态行，仍校验状态码。
+http_code_ok() {
+  case "$1" in 2??|3??|401|403) return 0 ;; *) return 1 ;; esac
+}
 port_up() {
-  local code
   if [ -n "$CURL" ]; then
-    code="$(curl -sk -o /dev/null --max-time 2 -w '%{http_code}' "http://${URL_HOST}:${PORT}/" 2>/dev/null)"
-    [ "$code" != "000" ] && return 0
-    return 1
+    local code
+    code="$(curl -sk -o /dev/null --max-time 2 -w '%{http_code}' "http://${URL_HOST}:${PORT}/" 2>/dev/null)" || return 1
+    http_code_ok "$code"
+    return $?
   fi
-  timeout 2 bash -c "exec 3<>/dev/tcp/${HOST}/${PORT}" 2>/dev/null && return 0
+  if [ -n "$TIMEOUT_BIN" ]; then
+    "$TIMEOUT_BIN" 3 bash -c '
+      exec 3<>"/dev/tcp/$1/$2" || exit 1
+      printf "GET / HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n" "$3" >&3
+      IFS= read -r line <&3 || exit 1
+      set -- $line
+      case "$2" in 2??|3??|401|403) exit 0 ;; *) exit 1 ;; esac
+    ' _ "$HOST" "$PORT" "$URL_HOST" >/dev/null 2>&1
+    return $?
+  fi
   return 1
 }
 
@@ -81,9 +102,20 @@ unit_state() {
   [ "$NO_SYSTEMD" = "1" ] && { echo "nosystemd"; return; }
   [ -n "$SYSTEMCTL" ] || { echo "nosystemd"; return; }
   local st
-  st="$("$SYSTEMCTL" --user is-active "$UNIT" 2>/dev/null)"
+  st="$(run_systemctl 5 is-active "$UNIT" 2>/dev/null)"
   [ -z "$st" ] && st="unknown"
   echo "$st"
+}
+
+# 所有 systemctl 调用都加超时，避免 user manager / D-Bus 卡住时看护永久停在
+# 同步调用里（还会占住单实例锁）。
+run_systemctl() {
+  local timeout_seconds="$1"; shift
+  if [ -n "$TIMEOUT_BIN" ]; then
+    "$TIMEOUT_BIN" "$timeout_seconds" "$SYSTEMCTL" --user "$@"
+  else
+    "$SYSTEMCTL" --user "$@"
+  fi
 }
 
 # ----------------------------- 拉起服务 --------------------------------------
@@ -95,7 +127,7 @@ start_service() {
     active)
       # 单元“活着”但端口不通 = 进程挂死/白屏卡死 → 重启单元
       log warn "unit=${st} but port ${PORT} down (process likely hung); systemctl restart $UNIT"
-      if [ "$NO_SYSTEMD" != "1" ] && [ -n "$SYSTEMCTL" ] && "$SYSTEMCTL" --user restart "$UNIT" >/dev/null 2>&1; then
+      if [ "$NO_SYSTEMD" != "1" ] && [ -n "$SYSTEMCTL" ] && run_systemctl 5 restart "$UNIT" >/dev/null 2>&1; then
         return 0
       fi
       return 1
@@ -107,8 +139,8 @@ start_service() {
     inactive|failed)
       if [ "$NO_SYSTEMD" != "1" ] && [ -n "$SYSTEMCTL" ]; then
         log info "start via systemd: reset-failed + start $UNIT"
-        "$SYSTEMCTL" --user reset-failed "$UNIT" >/dev/null 2>&1 || true
-        if "$SYSTEMCTL" --user start "$UNIT" >/dev/null 2>&1; then
+        run_systemctl 5 reset-failed "$UNIT" >/dev/null 2>&1 || true
+        if run_systemctl 5 start "$UNIT" >/dev/null 2>&1; then
           log info "systemd start issued: $UNIT"
           return 0
         fi
@@ -117,21 +149,53 @@ start_service() {
       ;&
     unknown|nosystemd)
       # systemd 不可用/单元未知 → 直接裸命令拉起（绝不打开浏览器）
-      if [ "${DSH_WATCH_IN_TRANSIENT:-0}" = "1" ] && command -v systemd-run >/dev/null 2>&1; then
+      if in_transient_unit && command -v systemd-run >/dev/null 2>&1; then
         # 本次 once 运行在 systemd-run 的 transient 单元里：若直接 setsid 派发，
         # once 退出（端口就绪）时 systemd 会清理该单元 cgroup，把刚拉起的 dsh
         # 一起杀掉（实测确认）。所以裸拉起也包一层独立 transient 单元。
         local raw_unit="dsh-web-raw-$(date +%s)"
-        log info "raw launch via systemd-run (unit=$raw_unit)"
-        systemd-run --user --collect --unit="$raw_unit" \
-          --setenv=PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}" \
-          /usr/bin/bash -c "cd \"$START_CWD\" && exec $START_CMD" \
-          >>"$HOME/.dsh/dsh-web.log" 2>&1 &
+        # 用 0600 载荷文件传递完整环境（含代理/DSH_HOME），不把环境（尤其凭据）
+        # 放进 systemd-run 参数；bootstrap 读取后立即删除该文件。
+        local payload
+        payload="$(mktemp "$BASE_HOME/.dsh-watchdog-launch-XXXXXX.sh" 2>/dev/null || true)"
+        if [ -n "$payload" ]; then
+          chmod 600 "$payload" 2>/dev/null || true
+          {
+            printf '#!/usr/bin/env bash\n'
+            export -p | grep -v '^declare -x BASH_FUNC_' || true
+            printf 'rm -f -- %q\n' "$payload"
+            printf 'cd -- %q || exit 1\n' "$START_CWD"
+            printf 'exec %s\n' "$START_CMD"
+          } >"$payload" 2>/dev/null || { rm -f -- "$payload"; payload=""; }
+        fi
+        if [ -n "$payload" ]; then
+          log info "raw launch via systemd-run (unit=$raw_unit)"
+          if [ -n "$TIMEOUT_BIN" ]; then
+            "$TIMEOUT_BIN" 15 systemd-run --user --collect --unit="$raw_unit" /usr/bin/bash "$payload" \
+              >>"$BASE_HOME/dsh-web.log" 2>&1 &
+          else
+            systemd-run --user --collect --unit="$raw_unit" /usr/bin/bash "$payload" \
+              >>"$BASE_HOME/dsh-web.log" 2>&1 &
+          fi
+          return 0
+        fi
+        log warn "unable to create systemd-run environment payload; falling back to PATH-only launch"
+        if [ -n "$TIMEOUT_BIN" ]; then
+          "$TIMEOUT_BIN" 15 systemd-run --user --collect --unit="$raw_unit" \
+            --setenv=PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}" \
+            /usr/bin/bash -c "cd \"$START_CWD\" && exec $START_CMD" \
+            >>"$BASE_HOME/dsh-web.log" 2>&1 &
+        else
+          systemd-run --user --collect --unit="$raw_unit" \
+            --setenv=PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}" \
+            /usr/bin/bash -c "cd \"$START_CWD\" && exec $START_CMD" \
+            >>"$BASE_HOME/dsh-web.log" 2>&1 &
+        fi
         return 0
       fi
       # setsid --fork + exec：新会话、无残留包装进程；bash -c 而非 -l，避开登录 profile 副作用
       log info "raw launch: $START_CMD"
-      setsid --fork bash -c "cd \"$START_CWD\" && exec $START_CMD" >>"$HOME/.dsh/dsh-web.log" 2>&1 &
+      setsid --fork bash -c "cd \"$START_CWD\" && exec $START_CMD" >>"$BASE_HOME/dsh-web.log" 2>&1 &
       log info "raw launch issued (detached session)"
       return 0
       ;;
@@ -203,26 +267,54 @@ proc_starttime() { # $1=pid → /proc/<pid>/stat 的 starttime；comm 可能含�
   set -- $rest
   echo "${20}"
 }
+proc_state() { # $1=pid → /proc/<pid>/stat 的进程状态（field 3）
+  local rest
+  rest="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+  rest="${rest##*) }"
+  set -- $rest
+  echo "${1}"
+}
 pid_alive() { # $1=pid $2=期望 starttime（可空）：进程在且身份吻合 → 0
   [ -d "/proc/$1" ] || return 1
+  local state
+  state="$(proc_state "$1" 2>/dev/null)" || return 1
+  case "$state" in Z|X) return 1 ;; esac
   if [ -n "$2" ]; then
     [ "$(proc_starttime "$1")" = "$2" ] || return 1
   fi
   return 0
 }
 
-once_main() {
-  local pid="${DSH_WATCH_PID:-0}"
-  # 允许命令行覆盖：--pid N  --port N  --raw-cmd "命令"  --unit NAME
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --pid) pid="${2:?}"; shift 2 ;;
-      --port) PORT="${2:?}"; shift 2 ;;
-      --raw-cmd) START_CMD="$2"; shift 2 ;;
-      --unit) UNIT="${2:?}"; shift 2 ;;
-      *) shift ;;
+# 从宿主进程的 cgroup 最内层 .service 推导 systemd 用户单元名；手工从终端/scope
+# 启动时最内层不是 .service，返回失败并继续用默认 dsh-web 或环境变量覆盖。
+derive_unit_from_pid() {
+  [ -r "/proc/$1/cgroup" ] || return 1
+  local line path last
+  while IFS=: read -r _ _ path; do
+    last="${path##*/}"
+    case "$last" in
+      user@*.service) continue ;;
+      *.service)
+        last="${last%.service}"
+        case "$last" in *[!A-Za-z0-9_.@:-]*) continue ;; esac
+        printf '%s\n' "$last"
+        return 0
+        ;;
     esac
-  done
+  done < "/proc/$1/cgroup"
+  return 1
+}
+
+in_transient_unit() {
+  if [ -r /proc/self/cgroup ]; then
+    grep -Eq 'dsh-about-[A-Za-z0-9_.-]+\.service(/|$)' /proc/self/cgroup || return 1
+    return 0
+  fi
+  [ "${DSH_WATCH_IN_TRANSIENT:-0}" = "1" ]
+}
+
+once_main() {
+  local pid="${ONCE_PID:-0}"
 
   local host_wait deadline
   host_wait="${DSH_WATCH_HOST_WAIT:-180}"
@@ -233,15 +325,17 @@ once_main() {
 
   # ── 阶段 0：等宿主退出（最多 host_wait 秒）──
   if [ "$pid" -gt 0 ] 2>/dev/null; then
-    local st at0
+    local st at0 host_deadline
     st="$(proc_starttime "$pid")"
     at0="$(date +%s)"
-    while [ "$(date +%s)" -lt $(( at0 + host_wait )) ]; do
+    host_deadline=$(( at0 + host_wait ))
+    [ "$host_deadline" -gt "$deadline" ] && host_deadline="$deadline"
+    while [ "$(date +%s)" -lt "$host_deadline" ]; do
       pid_alive "$pid" "$st" || break
       sleep 1
     done
     if pid_alive "$pid" "$st"; then
-      log warn "[once] host pid $pid still alive after ${host_wait}s (update cancelled?); exiting without action"
+      log warn "[once] host pid $pid still alive after ${host_wait}s (or max runtime reached; update cancelled?); exiting without action"
       exit 0
     fi
     log info "[once] host pid $pid exited"
@@ -251,14 +345,19 @@ once_main() {
   # 宿主刚退出时旧 socket 可能仍在收尾（TIME_WAIT / 关闭竞态），若此刻误判
   # “端口在线”会提前退出、无人拉起。最多等 15s：期间端口若始终不掉，
   # 说明已有新实例/systemd 在服务 → 判定完成。否则等它掉线后进入数秒流程。
-  local settled=0
-  while [ "$settled" -lt 15 ]; do
-    port_up || break
-    sleep 1
-    settled=$((settled + 1))
+  local settle_deadline port_still_up=1
+  settle_deadline=$(( $(date +%s) + 15 ))
+  [ "$settle_deadline" -gt "$deadline" ] && settle_deadline="$deadline"
+  while [ "$(date +%s)" -lt "$settle_deadline" ]; do
+    if port_up; then
+      sleep 1
+    else
+      port_still_up=0
+      break
+    fi
   done
-  if [ "$settled" -ge 15 ]; then
-    log info "[once] port stayed up ${settled}s after host exit (a replacement may already be serving); exiting"
+  if [ "$port_still_up" = 1 ]; then
+    log info "[once] port stayed up after host exit (a replacement may already be serving); exiting"
     exit 0
   fi
 
@@ -275,8 +374,8 @@ once_main() {
       if [ $(( $(date +%s) - once_activating_since )) -gt 60 ]; then
         log warn "[once] unit stuck in auto-restart >60s; forcing reset-failed + start $UNIT"
         [ "$NO_SYSTEMD" != "1" ] && [ -n "$SYSTEMCTL" ] && {
-          "$SYSTEMCTL" --user reset-failed "$UNIT" >/dev/null 2>&1 || true
-          "$SYSTEMCTL" --user start "$UNIT" >/dev/null 2>&1 || true
+          run_systemctl 5 reset-failed "$UNIT" >/dev/null 2>&1 || true
+          run_systemctl 5 start "$UNIT" >/dev/null 2>&1 || true
         }
         once_activating_since=0
       fi
@@ -321,7 +420,76 @@ once_relaunch() {
 }
 
 # ----------------------------- 单次诊断 / 入口分发 ----------------------------
-case "${1:-}" in
+usage() {
+  cat >&2 <<'EOF'
+usage: dsh-watchdog [check|once] [--pid N] [--port N] [--host HOST] [--unit NAME] [--raw-cmd CMD]
+  (无参数)  常驻看护：端口掉线后按退避策略拉起 dsh web
+  check     只检查一次端口状态并退出（诊断用）
+  once      一次性看护：等宿主退出后拉起并退出（更新链路用）
+EOF
+}
+
+COMMAND=""
+ONCE_PID="${DSH_WATCH_PID:-0}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    once|check)
+      if [ -n "$COMMAND" ]; then usage; exit 2; fi
+      COMMAND="$1"
+      shift
+      ;;
+    --pid)
+      [ "$#" -ge 2 ] || { usage; exit 2; }
+      case "$2" in ''|*[!0-9]*) usage; exit 2 ;; esac
+      ONCE_PID="$2"
+      shift 2
+      ;;
+    --port)
+      [ "$#" -ge 2 ] || { usage; exit 2; }
+      case "$2" in ''|*[!0-9]*) usage; exit 2 ;; esac
+      PORT="$2"
+      shift 2
+      ;;
+    --unit)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { usage; exit 2; }
+      case "$2" in *[!A-Za-z0-9_.@:-]*) usage; exit 2 ;; esac
+      UNIT="$2"
+      shift 2
+      ;;
+    --host)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { usage; exit 2; }
+      HOST="$2"
+      shift 2
+      ;;
+    --raw-cmd)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { usage; exit 2; }
+      START_CMD="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage
+      exit 2
+      ;;
+  esac
+done
+
+case "$HOST" in 0.0.0.0|"") HOST="127.0.0.1" ;; "::"|"[::]") HOST="::1" ;; esac
+URL_HOST="$HOST"; case "$HOST" in *:*) URL_HOST="[$HOST]" ;; esac
+case "$PORT" in ''|*[!0-9]*) usage; exit 2 ;; esac
+PORT=$((10#$PORT))
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then usage; exit 2; fi
+case "$ONCE_PID" in ''|*[!0-9]*) usage; exit 2 ;; esac
+ONCE_PID=$((10#$ONCE_PID))
+if [ -z "$UNIT" ]; then
+  UNIT="$(derive_unit_from_pid "$ONCE_PID" 2>/dev/null || true)"
+  [ -n "$UNIT" ] || UNIT="dsh-web"
+fi
+
+case "$COMMAND" in
   check)
     if port_up; then
       echo "UP: dsh web serving on port ${PORT} (unit=$(unit_state))"
@@ -331,17 +499,18 @@ case "${1:-}" in
     exit 1
     ;;
   once)
-    shift
+    # bash once 与常驻看护共用同一把锁（Node 版也会尝试同一把锁文件）。
+    exec 9>"$LOCKFILE" || { echo "unable to open lock $LOCKFILE" >&2; exit 1; }
+    if ! flock -n 9; then
+      echo "another dsh-watchdog already running (lock=$LOCKFILE)" >&2
+      exit 1
+    fi
     once_fails=0
-    once_main "$@"
+    once_main
     exit 0
     ;;
   "")
     : # 无参数 → 走下方常驻主循环
-    ;;
-  *)
-    echo "usage: dsh-watchdog [check|once]" >&2
-    exit 2
     ;;
 esac
 
@@ -382,8 +551,8 @@ while true; do
     if [ $(( $(date +%s) - activating_since )) -gt 60 ]; then
       log warn "unit stuck in auto-restart for >60s; forcing reset-failed + start $UNIT"
       [ "$NO_SYSTEMD" != "1" ] && [ -n "$SYSTEMCTL" ] && {
-        "$SYSTEMCTL" --user reset-failed "$UNIT" >/dev/null 2>&1 || true
-        "$SYSTEMCTL" --user start "$UNIT" >/dev/null 2>&1 || true
+        run_systemctl 5 reset-failed "$UNIT" >/dev/null 2>&1 || true
+        run_systemctl 5 start "$UNIT" >/dev/null 2>&1 || true
       }
       activating_since=0
       next_action=0

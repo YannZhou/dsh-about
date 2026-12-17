@@ -10,7 +10,7 @@ import { pruneBackups, runUpdateTransaction, snapshotInstall, restoreSnapshot, v
 import { resolveInstallContext, cliEntry, packageRootFromEntry, resolveNpmCommand } from "../lib/install-context.mjs";
 import { runCommand } from "../lib/process-runner.mjs";
 import { startUpdateJob, waitForUpdateJob } from "../lib/update-jobs.mjs";
-import { acquireUpdateLock, releaseUpdateLock, readUpdateStatus, writeJsonAtomic, readJson, processIdentity, ownerAlive, sleep, pruneJobDirectories } from "../lib/update-state.mjs";
+import { acquireUpdateLock, claimUpdateLock, releaseUpdateLock, readUpdateStatus, writeJsonAtomic, readJson, processIdentity, ownerAlive, sleep, pruneJobDirectories } from "../lib/update-state.mjs";
 import { launchBackground } from "../lib/background-launch.mjs";
 import { lastUpdateFailure, recordUpdateFailure, updateFailureHistory, registryMissingPackage } from "../lib/update-diagnostics.mjs";
 
@@ -56,6 +56,7 @@ test("snapshot materializes a linked root and internal dependency links", { skip
  assert.equal(restored.ok, true, restored.error);
  assert.equal(installed(f), "1.2.3");
  assert.equal(fs.readFileSync(path.join(f.installRoot, "dependency"), "utf8"), "before");
+ assert(fs.existsSync(saved.snapshot), "snapshot stays until the caller persists the recovered state");
 });
 
 test("independent transaction pins prefix/registry and repairs missing CLI", async t => {
@@ -390,6 +391,7 @@ for(const invalid of ["entry", "dependency", "client"]) test(`plugin recovery re
  const f=fixture(t); const {recoverUpdate}=await import("../lib/update-recovery.mjs");
  const root=path.join(path.dirname(f.config.directory),"profiles","web","node_modules","@yannzhou","dsh-about");
  fs.mkdirSync(root,{recursive:true}); fs.writeFileSync(path.join(root,"package.json"),JSON.stringify({name:"@yannzhou/dsh-about",version:"1.8.3",type:"module",main:"./index.js",exports:{"./client":"./client.js"},dsh:{bundle:{patch:"./cordis.patch.yml"}}}));
+ fs.writeFileSync(path.join(path.dirname(path.dirname(path.dirname(root))),"package.json"),JSON.stringify({dependencies:{"@yannzhou/dsh-about":"1.8.3"}}));
  fs.writeFileSync(path.join(root,"client.js"),invalid==="client"?"function (":"window.__ModuleLoader__.load({});");
  fs.writeFileSync(path.join(root,"cordis.patch.yml"),"fixture\n");
  if(invalid!=="entry")fs.writeFileSync(path.join(root,"index.js"),invalid==="dependency"?"import './missing.mjs';":"export const name='dsh-about';");
@@ -473,6 +475,17 @@ test("killed-worker snapshot can be recovered explicitly after all writers stop"
  assert.equal(readUpdateStatus(f.config.directory).needsRecovery,false); assert(!fs.existsSync(path.join(f.config.directory,"update.lock")));
 });
 
+test("recovery clears a missing snapshot when the live tree is already the pre-update version", async t=>{
+ const f=fixture(t); const {recoverUpdate}=await import("../lib/update-recovery.mjs");
+ const id="1234567890abcdef12345678";
+ writeJsonAtomic(path.join(f.config.directory,"jobs",id,"config.json"),f.config);
+ writeJsonAtomic(path.join(f.config.directory,"update-state.json"),{id,kind:"dsh",target:"1.2.4",currentVersion:"1.2.3",inProgress:true,stage:"rolling-back",owner:{pid:2147483647},backup:path.join(f.config.backupDir,"dsh-1.2.3-missing")});
+ const result=await recoverUpdate(f.config.directory);
+ assert.equal(result.ok,true,result.error);
+ assert.equal(installed(f),"1.2.3");
+ const state=readUpdateStatus(f.config.directory); assert.equal(state.needsRecovery,false);
+});
+
 test("manual recovery refuses a live update owner", async t=>{
  const f=fixture(t);const {recoverUpdate}=await import("../lib/update-recovery.mjs");const saved=snapshotInstall(f.context,f.config.backupDir);
  writeJsonAtomic(path.join(f.config.directory,"update-state.json"),{id:"1234567890abcdef12345678",inProgress:false,needsRecovery:true,owner:processIdentity(),backup:saved.snapshot});
@@ -547,19 +560,17 @@ test("CLI verification uses the host Node even when PATH selects another node",{
  assert.equal(result.ok,true,result.out);
 });
 
-test("transient watchdog preserves environment when relaunching without a known systemd service",{skip:process.platform==="win32"},async t=>{
- const f=makeFixture();const readyFile=path.join(f.base,"raw-watch-ready.json"),record=path.join(f.base,"raw-service.json"),launchRecord=path.join(f.base,"raw-launch.json");
+test("watchdog ignores a stale transient flag and raw-launches with preserved environment",{skip:process.platform==="win32"},async t=>{
+ const f=makeFixture();const readyFile=path.join(f.base,"raw-watch-ready.json"),record=path.join(f.base,"raw-service.json");
  const fakeBin=path.join(f.base,"fake-bin");fs.mkdirSync(fakeBin);
  fs.writeFileSync(path.join(fakeBin,"systemctl"),`#!${process.execPath}\nconsole.log('unknown');process.exitCode=3;`,{mode:0o755});
- fs.writeFileSync(path.join(fakeBin,"systemd-run"),`#!${process.execPath}\nconst fs=require('node:fs');const{spawn}=require('node:child_process');const args=process.argv.slice(2);const index=args.indexOf(${JSON.stringify(process.execPath)});const child=spawn(args[index],args.slice(index+1),{env:{PATH:${JSON.stringify(path.dirname(process.execPath))}},stdio:'ignore',detached:true});fs.writeFileSync(${JSON.stringify(launchRecord)},JSON.stringify({pid:child.pid,args}));child.on('error',()=>{process.exitCode=1;});child.unref();`,{mode:0o755});
  const script=path.join(f.base,"raw-server.mjs");fs.writeFileSync(script,`import http from 'node:http';import fs from 'node:fs';const server=http.createServer((q,r)=>r.end('fixture'));server.listen(0,'127.0.0.1',()=>fs.writeFileSync(${JSON.stringify(record)},JSON.stringify({pid:process.pid,home:process.env.DSH_HOME,custom:process.env.DSH_FIXTURE_ENV})));`);
  let watchdogPid;
- t.after(()=>{for(const pid of [watchdogPid,readJson(record)?.pid,readJson(launchRecord)?.pid]){if(pid){try{process.kill(pid,'SIGTERM');}catch{}}}f.cleanup();});
+ t.after(()=>{for(const pid of [watchdogPid,readJson(record)?.pid]){if(pid){try{process.kill(pid,'SIGTERM');}catch{}}}f.cleanup();});
  const {fileURLToPath}=await import('node:url');
  const ready=await launchBackground(fileURLToPath(new URL('../bin/dsh-watchdog.mjs',import.meta.url)),['once'],{directory:f.base,readyFile,systemdRun:null,env:{...process.env,PATH:fakeBin+path.delimiter+process.env.PATH,DSH_HOME:f.base,DSH_FIXTURE_ENV:'preserved-private-env',DSH_WATCH_NO_SYSTEMD:'0',DSH_WATCH_IN_TRANSIENT:'1',DSH_WATCH_PID:'0',DSH_WATCH_PORT:'9',DSH_WATCH_COUNTDOWN:'0',DSH_WATCH_READY:readyFile,DSH_WATCH_ARGV:JSON.stringify([process.execPath,script])}});
  watchdogPid=ready.pid;await until(()=>fs.existsSync(record),10000);
  assert.equal(readJson(record).home,f.base);assert.equal(readJson(record).custom,'preserved-private-env');
- assert(!JSON.stringify(readJson(launchRecord).args).includes('preserved-private-env'));
 });
 
 test("pruneBackups keeps the newest snapshot and removes older successful ones", t => {
@@ -582,11 +593,23 @@ test("pruneJobDirectories keeps recent job folders and protects the current one"
 	t.after(() => fs.rmSync(base, { recursive: true, force: true }));
 	const jobs = path.join(base, "jobs");
 	fs.mkdirSync(jobs);
-	for (const name of ["old", "current", "recent"]) fs.mkdirSync(path.join(jobs, name));
+	for (const name of ["old", "current", "recent", "failed"]) fs.mkdirSync(path.join(jobs, name));
+	writeJsonAtomic(path.join(jobs, "failed", "failure.json"), { id: "failed", finishedAt: Date.now() });
 	const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
 	fs.utimesSync(path.join(jobs, "old"), old, old);
+	fs.utimesSync(path.join(jobs, "failed"), old, old);
 	assert.equal(pruneJobDirectories(base, { keep: 1, exclude: ["current"] }), 1);
-	assert.deepEqual(fs.readdirSync(jobs).sort(), ["current", "recent"]);
+	assert.deepEqual(fs.readdirSync(jobs).sort(), ["current", "failed", "recent"]);
+});
+
+test("a job can be claimed by only one worker", t => {
+	const base = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-claim-"));
+	t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+	const lock = acquireUpdateLock(base, "dsh", "2.0.0");
+	fs.mkdirSync(path.join(base, "jobs", lock.id), { recursive: true });
+	claimUpdateLock(base, lock);
+	assert.throws(() => claimUpdateLock(base, lock), /已被另一个 worker 领取/);
+	releaseUpdateLock(base, lock);
 });
 
 test("Linux ownerAlive rejects a reused PID with a different starttime fingerprint", { skip: process.platform !== "linux" }, () => {

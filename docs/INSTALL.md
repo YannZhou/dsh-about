@@ -4,8 +4,8 @@
 
 ## 前提
 
-- 已装 DeepSeek Harness：`npm i -g @deepseek-ai/dsh`（Node ≥ 18）。
-- dsh CLI 支持 `dsh plugin` 子命令（0.x 均支持）。
+- 已装 DeepSeek Harness：`npm i -g @deepseek-ai/dsh`。Node 版本需满足所装 DSH 的要求（例如 DSH 0.3.0-rc.2 要求 `^24.22.3 || >=26.13.1`）；本插件代码自身要求 Node ≥ 18。
+- dsh CLI 支持 `dsh plugin` 子命令（本插件支持 0.1.2 起的 0.x）。
 
 > [!IMPORTANT]
 > **npm ≥ 12 用户**：npm 12 默认拦截依赖的安装脚本，dsh 的原生依赖
@@ -35,10 +35,10 @@
 > （实际依赖树扫描 ∪ 历史原生依赖表 ∪ 你 .npmrc 里已有的条目），安装后自动校验
 > （install-scripts 警告 + dsh --version 双信号），不健康时带 `--force` 自动重装
 > 一次自愈，仍失败才报错。因此用插件更新即可，无需手动处理以上细节。
-> 插件每次启动还会自动扫描 dsh 实际依赖树，把原生模块以白名单形式追加进
+> 插件每次启动还会自动扫描 dsh 实际依赖树，把其中带 install 脚本的包以白名单形式追加进
 > `~/.npmrc`（只追加不覆盖，写前自动备份），手动 `npm install -g @deepseek-ai/dsh`
 > 升级同样无需操心。卸载插件时这些条目会**保留**（它们保护的是 dsh 本体的
-> 手动升级）；确实要清掉时用 `DSH_ABOUT_NPMRC_CLEANUP=1 dsh plugin remove dsh-about`。
+> 手动升级）；确实要清掉时在卸载后运行清理脚本并设置 `DSH_ABOUT_NPMRC_CLEANUP=1`。
 
 > [!NOTE]
 > **官方桌面端用户**：Windows / macOS 官方桌面端把 DSH 打包在只读 `app.asar` 内，
@@ -118,15 +118,15 @@ dsh plugin --profile web remove dsh-about
 - **文件层**：profile node_modules 里的包实体（含内置看护脚本）随包删除。
 - **进程**：更新链路的一次性看护进程在端口就绪后自动退出，不驻留。
 
-运行期数据（`$DSH_HOME/dsh-about/` 数据目录、日志与锁文件）在没有其他 profile 使用、没有更新或恢复任务、也没有活动看护时，由 `scripts/postuninstall.js` 清理。仍在使用或需要恢复的共享数据会保留。
+运行期数据（`$DSH_HOME/dsh-about/` 数据目录、日志与锁文件）在没有其他 profile 使用、没有更新或恢复任务、也没有活动看护时可以清理。仍在使用或需要恢复的共享数据会保留。
 
-> **钩子触发条件**：npm 安装会正常触发 postuninstall；但 `link:` / 本地路径 / `file:` tarball 安装不触发（GitHub `git+` 视 pnpm 解析形态也可能不触发）。未触发时补跑兜底脚本：
+> **注意：当前 npm 7+ 与 pnpm 不会执行依赖包自身的 `postuninstall` 生命周期**，`dsh plugin remove` 只是把参数转发给 pnpm，因此卸载插件后需要手动运行清理脚本：
 > ```sh
 > bash scripts/uninstall.sh                                   # POSIX：克隆目录内
 > node scripts/uninstall.mjs                                  # Windows：默认没有 bash
 > # 两个入口均须在完整项目目录中运行（共用 Node 清理逻辑）。
 > ```
-> 两个兜底脚本清理的目标与安全判断完全一致（`uninstall.mjs` 直接复用 `scripts/postuninstall.js` 的实现），数据目录非默认时可先设 `DSH_HOME` 再跑。
+> 两个入口清理的目标与安全判断完全一致（`uninstall.mjs` 直接复用 `scripts/postuninstall.js` 的实现），数据目录非默认时可先设 `DSH_HOME` 再跑。清理会删除 `$DSH_HOME/dsh-about/auth.json`（GitHub token）等运行期数据；如需保留，请先备份。要连带清理用户 `.npmrc` 中的 allow-scripts 条目，请设置 `DSH_ABOUT_NPMRC_CLEANUP=1`。
 
 唯一可选手动项：若你曾手动执行过 `cp bin/dsh-watchdog ~/.local/bin/`（为独立使用 `check`/`once` 命令），按需自行删除；插件本身不需要它。
 
@@ -146,7 +146,7 @@ dsh plugin --profile web remove dsh-about
 
 DSH 本体更新会先校验 Node 版本，再在临时目录试装目标版本并运行 `dsh --version`。从网页发起更新时，还会用临时配置和随机端口检查 DSH Web。通过后才创建快照并正式安装。
 
-失败后打开「设置 → 关于 → 上次更新失败」，可查看错误、各阶段退出码与回滚结果。「复制诊断」可将这些信息交给 Astra 复现。「检查更新」下方的主面板只展示最新一条待处理失败；其余待处理记录进入「检查更新」右侧感叹号的报错历史，未处理记录保持亮色，已被当前版本覆盖的旧记录标灰并标注「已覆盖」，点击感叹号可打开可上下滚动的完整历史。
+失败后打开「设置 → 关于 → 上次更新失败」，可查看错误、各阶段退出码与回滚结果。「复制诊断」可将这些信息交给 Astra 复现。「检查更新」下方的主面板只展示最新一条待处理失败；其余待处理记录进入「检查更新」右侧感叹号的报错历史，未处理记录保持亮色，已被当前版本覆盖的旧记录标灰并标注「已覆盖」，点击感叹号可打开可上下滚动的历史（最多显示最近 20 条）。
 
 失败记录不会因为后续成功而删除；是否进入页面常驻列表只按版本判断：报错目标版本小于等于当前已安装版本（或同类更新之后已成功）时，不再出现在常驻列表，但仍保留在感叹号的历史预览与二级菜单中并标记为已覆盖，记录本身留在磁盘供诊断。更新状态保存在 `$DSH_HOME/dsh-about/update-state.json`，任务诊断保存在同目录的 `jobs/<任务 ID>/failure.json`，过程日志为 `update.log`。
 

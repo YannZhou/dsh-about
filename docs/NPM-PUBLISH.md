@@ -26,7 +26,7 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 **一次性配置**：仓库 Settings → Secrets and variables → Actions → 新建 secret `NPM_TOKEN`，
 值是 npm 网页生成的 Granular Access Token（Read and write、勾 Bypass 2FA、包权限覆盖 `dsh-about`）。
 如果 npm 的 granular token 只能按 scope 勾选、无法选中未 scoped 的 `dsh-about`，可以改用
-**All packages** 范围，或配置 npm Trusted Publishing。没配这个 secret，CI 会在发布步骤失败。
+**All packages** 范围。当前 workflow 仍以 `NPM_TOKEN` 发布，同时会请求 OIDC token 生成 npm provenance（`--provenance`）；要完全改用 npm Trusted Publishing，需要把 workflow 里的 `NODE_AUTH_TOKEN` 环境变量移除并按 npm 控制台配置发布者。没配这个 secret，CI 会在发布步骤失败。
 
 **手工兜底**（CI 挂了 / 临时没配 secret）：
 
@@ -75,5 +75,5 @@ dsh plugin --profile web add dsh-about   # 匿名安装应成功
 
 ## 随包发布的文档
 
-`package.json` 的 `files` 白名单包含 `README.md`、`AI-INSTALL.md`、`LICENSE`、`assets/`、`docs/`、
-`screenshots.json`（市场详情截图声明），随 npm 包一并分发。
+`package.json` 的 `files` 白名单包含 `README.md`、`RELEASE.md`、`AI-INSTALL.md`、`LICENSE`、`assets/`、`docs/`、
+`screenshots.json`（市场详情截图声明，当前为空数组；补充新版界面截图后再填写路径）、`locale/`、`icon.svg`、`test/`（供包内自检），随 npm 包一并分发。

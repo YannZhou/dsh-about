@@ -19,11 +19,12 @@ concurrency:
 
 jobs:
   test:
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        node: [18, 24]
+        node: [18, 24, 26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -48,9 +49,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          TESTS="$(grep -E '^# tests ' test-output.txt | awk '{print $3}' | tail -1)"
           PASS="$(grep -E '^# pass ' test-output.txt | awk '{print $3}' | tail -1)"
-          echo "通过用例数：${PASS:-未取到}"
-          if [ -z "${PASS:-}" ] || [ "$PASS" -lt 100 ]; then
-            echo "::error::通过用例数异常（${PASS:-空}），测试可能没有真正执行"
+          SKIP="$(grep -E '^# skipped ' test-output.txt | awk '{print $3}' | tail -1)"
+          echo "用例总数：${TESTS:-未取到}，通过：${PASS:-未取到}，跳过：${SKIP:-未取到}"
+          if [ -z "${TESTS:-}" ] || [ "$TESTS" -lt 250 ] || [ -z "${PASS:-}" ] || [ "$PASS" -lt 220 ] || [ -z "${SKIP:-}" ] || [ "$SKIP" -gt 30 ]; then
+            echo "::error::用例数量异常（总数=${TESTS:-空} 通过=${PASS:-空} 跳过=${SKIP:-空}），测试可能被删减或未真正执行"
             exit 1
           fi

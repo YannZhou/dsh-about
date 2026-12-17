@@ -12,6 +12,8 @@ import { npmVersionTuple, npmSupportsAllowScripts, allowScriptsArgsFor } from ".
 import { busyFileHint, BUSY_FILE_RE } from "../lib/update-diagnostics.mjs";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-about-win-fix-"));
+process.env.NPM_CONFIG_USERCONFIG = path.join(tmp, "empty-user-npmrc");
+fs.writeFileSync(process.env.NPM_CONFIG_USERCONFIG, "");
 test.after(async () => {
 	// 刚退出的 node.exe 副本可能仍被 Windows 短暂占用（镜像句柄 / 杀软），带重试清理。
 	for (let attempt = 0; attempt < 8; attempt++) {

@@ -78,6 +78,14 @@ test("legacy pid-only progress is not mistaken for an abandoned update",async()=
  writeJsonAtomic(stateFile,{inProgress:true,stage:"installing",pid:process.pid});
  const r=await request(host.port,"/dsh-about/update-status");assert.equal(r.json.inProgress,true);
 });
+test("source ids are own properties and prototype keys cannot poison source.json",async()=>{
+ for(const source of ["toString","__proto__","constructor","hasOwnProperty"]){
+  const r=await request(host.port,"/dsh-about/source",{method:"POST",headers:{"content-type":"application/json",origin:host.url},body:JSON.stringify({source})});
+  assert.equal(r.status,400,r.body);assert.match(r.body,/未知的更新源/);
+ }
+ const sources=await request(host.port,"/dsh-about/source");
+ assert.notEqual(sources.json.current,"toString");
+});
 
 test("plugin update records its original profile before the installer starts",async()=>{
  const fixture=makeFixture(); const argv=process.argv[1]; const stub=installFetchStub();
@@ -88,7 +96,9 @@ test("plugin update records its original profile before the installer starts",as
   const entry=path.join(fixture.installRoot,"bin","dsh.mjs");
   fs.writeFileSync(entry,`import fs from 'node:fs';fs.copyFileSync(${JSON.stringify(stateFile)},${JSON.stringify(capture)});process.exitCode=1;`);
   process.argv[1]=entry;
-  stub.setRegistry(()=>new Response(JSON.stringify({latest:"9.0.0"}),{status:200}));
+  stub.setRegistry((url)=>new Response(JSON.stringify(url.endsWith("/dsh-about")
+    ? { versions: { "9.0.0": { version: "9.0.0" } } }
+    : { latest: "9.0.0" }),{status:200}));
   const response=await request(host.port,"/dsh-about/plugin-update",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({version:"9.0.0"})});
   assert.equal(response.status,200,response.body);assert.equal(response.json.ok,false);
   const state=JSON.parse(fs.readFileSync(capture,"utf8"));

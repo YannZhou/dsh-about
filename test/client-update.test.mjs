@@ -6,10 +6,31 @@ import vm from "node:vm";
 // Execute the shipped browser module with a minimal hook/DOM harness. Only the
 // selected effects are mounted; no network, browser dependencies or real timers.
 function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, options = {}) {
-	const effects = [], states = [], refs = [], intervals = new Map(), listeners = new Map(), storage = new Map();
+	const effects = [], states = [], refs = [], intervals = new Map(), listeners = new Map(), storage = options.sessionStorage || new Map();
 	const mountedEffects = new Map(), localStorage = options.storage || new Map();
+	const timeouts = new Map(), pluginCleanups = [], components = new Map();
+	const dicts = {}, localeListeners = new Set(), opened = [];
+	let activeLocale = options.locale || "zh", localeRevision = 0, reloads = 0;
 	let data = initial, now = 0, calls = 0, stateIndex = 0, refIndex = 0, timerId = 0, component, plugin, dirty = false;
 	const fetched = [], requests = [];
+	const okResponse = (body, init = {}) => ({
+		ok: init.ok !== undefined ? init.ok : true,
+		status: init.status !== undefined ? init.status : 200,
+		json: async () => body
+	});
+	const lookup = (ns, key, params) => {
+		const table = (dicts[ns] && dicts[ns][activeLocale]) || (dicts[ns] && dicts[ns].zh) || {};
+		let template = table[key];
+		if (template === undefined) template = key;
+		if (!params) return template;
+		return String(template).replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match);
+	};
+	const locale = {
+		register(ns, dictionaries) { dicts[ns] = { ...(dicts[ns] || {}), ...dictionaries }; localeRevision += 1; return () => {}; },
+		bind(ns) { return (key, params) => lookup(ns, key, params); },
+		subscribe(listener) { localeListeners.add(listener); return () => localeListeners.delete(listener); },
+		getSnapshot() { return { active: activeLocale, revision: localeRevision }; }
+	};
 	const previousFocus = { isConnected: true, focus() { document.activeElement = this; } };
 	const React = {
 		useState(value) {
@@ -30,39 +51,71 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 		addEventListener(event, fn) { listeners.set(`${surface}:${event}`, fn); },
 		removeEventListener(event, fn) { if (listeners.get(`${surface}:${event}`) === fn) listeners.delete(`${surface}:${event}`); }
 	});
-	const document = { ...events("document"), activeElement: previousFocus, visibilityState: "visible", body: { innerText: "fixture" }, querySelector: () => null, createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild() {} } };
+	const document = { ...events("document"), activeElement: previousFocus, visibilityState: "visible", body: { innerText: "fixture" }, querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild() {} } };
+	const windowObject = {
+		...events("window"),
+		location: { port: "3080", reload() { reloads += 1; } },
+		open(url, target, features) { opened.push({ url, target, features }); },
+		localStorage: { getItem(key) { return localStorage.get(key) ?? null; }, setItem(key, value) { localStorage.set(key, value); } },
+		innerWidth: 1280, innerHeight: 800,
+		__ModuleLoader__: { load({ factory }) { plugin = factory(() => React); } }
+	};
+	const slotTable = {
+		inject(name, fn) {
+			if (options.noIconSlot && name === "settings.section.icon") throw new Error("slot not declared");
+			return fn();
+		},
+		register(spec, view) {
+			components.set(`${spec.name}:${spec.id}`, view);
+			if (spec.name === "settings.section" && spec.id === "about") component = view;
+			if (spec.name === "settings.section.icon" && spec.id === "about") components.set("icon", view);
+			return () => {};
+		}
+	};
 	const context = vm.createContext({
-		window: { ...events("window"), location: { port: "3080" },
-			localStorage: { getItem(key) { return localStorage.get(key) ?? null; }, setItem(key, value) { localStorage.set(key, value); } },
-			__ModuleLoader__: { load({ factory }) { plugin = factory(() => React); } } },
+		window: windowObject,
+		location: windowObject.location,
 		navigator: { platform: options.browserPlatform || "Win32", clipboard: options.clipboard },
 		document, Date: class extends Date { static now() { return now; } },
+		URL, AbortController: globalThis.AbortController, AbortSignal: globalThis.AbortSignal,
 		sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
 		fetch: async (url, init) => {
 			fetched.push(String(url));
 			requests.push({ url: String(url), init: init ?? null });
-			if (url.endsWith("/describe")) return { json: async () => options.describe || { ok: true, platform: options.platform, version: "1.0.0" } };
-			if (url.endsWith("/failure-history")) return { json: async () => options.failureHistory || { ok: true, failures: [] } };
+			if (typeof options.handleFetch === "function") {
+				const custom = await options.handleFetch(String(url), init ?? {});
+				if (custom !== undefined) return custom;
+			}
+			if (url.endsWith("/describe")) return okResponse(options.describe || { ok: true, platform: options.platform, version: "1.0.0", nonce: "old-nonce" });
+			if (url.endsWith("/failure-history")) return okResponse(options.failureHistory || { ok: true, failures: [] });
 			// 新增的可按 URL 指定响应的端点（桌面端只读 / Node 兼容性 / 插件自更新回归用）。
-			if (options.releases && url.includes("/releases")) return { json: async () => options.releases };
-			if (options.check && url.endsWith("/check")) return { json: async () => options.check };
-			if (options.versions && url.endsWith("/versions")) return { json: async () => options.versions };
-			if (options.pluginInfo && (url.endsWith("/plugin") || url.includes("/plugin?force=1"))) return { json: async () => options.pluginInfo };
-			if (options.pluginUpdateResult && url.endsWith("/plugin-update")) return { json: async () => options.pluginUpdateResult };
-			calls++; return { json: async () => data };
+			if (options.releases && url.includes("/releases")) return okResponse(options.releases);
+			if (options.check && url.endsWith("/check")) return okResponse(options.check);
+			if (options.versions && url.endsWith("/versions")) return okResponse(options.versions);
+			if (options.pluginInfo && (url.endsWith("/plugin") || url.includes("/plugin?force=1"))) return okResponse(options.pluginInfo);
+			if (options.pluginUpdateResult && url.endsWith("/plugin-update")) return okResponse(options.pluginUpdateResult);
+			if (options.updateResponse !== undefined && url.endsWith("/update")) return okResponse(options.updateResponse);
+			if (options.source !== undefined && url.endsWith("/source")) return okResponse(options.source);
+			calls++; return okResponse(data);
 		},
 		setInterval(fn, ms) { const id = ++timerId; intervals.set(id, { fn, ms }); return id; },
-		clearInterval(id) { intervals.delete(id); }, setTimeout() { return ++timerId; }, clearTimeout() {}
+		clearInterval(id) { intervals.delete(id); },
+		setTimeout(fn, ms) { const id = ++timerId; timeouts.set(id, { fn, ms }); return id; },
+		clearTimeout(id) { timeouts.delete(id); }
 	});
 	vm.runInContext(fs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8"), context);
-	plugin.apply({ effect(fn) { return fn(); }, locale: { register() {}, bind() { return () => "关于"; } }, slots: { inject(name, fn) { fn(); }, register(spec, view) { component = view; } } });
+	plugin.apply({
+		effect(fn) { const cleanup = fn(); if (typeof cleanup === "function") pluginCleanups.push(cleanup); return cleanup; },
+		get(name) { return name === "profileContext" ? options.profileContext : undefined; },
+		locale, slots: slotTable
+	});
 	const render = () => { stateIndex = refIndex = 0; effects.length = 0; return component(); };
 	const commitEffects = () => {
 		for (const [index, effect] of effects.entries()) {
 			const source = effect.fn.toString();
 			// 组件现在等 /describe 落地后才决定 npm/桌面分支；测试默认也挂载 describe，
 			// 避免在「未知态」下断言更新区（真实页面同样会先拿 describe）。
-			const selected = source.includes('fetch(ENDPOINT + "/describe")') || source.includes('"/update-status"') || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen") || (options.mountReleases && source.includes('"/releases"')) || (options.mountPlugin && source.includes("loadPluginInfo(false)"));
+			const selected = source.includes('ENDPOINT + "/describe"') || source.includes('"/update-status"') || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen") || source.includes("locale.subscribe") || source.includes('"/auth-device/poll"') || source.includes("pluginUpdateStore.set(pluginHasUpdate)") || (options.mountReleases && source.includes('"/releases"')) || (options.mountPlugin && source.includes("loadPluginInfo(false)")) || (options.mountSource && source.includes('"/source"'));
 			if (!selected) continue;
 			const previous = mountedEffects.get(index);
 			if (previous && effect.deps?.every((value, i) => Object.is(value, previous.deps?.[i]))) continue;
@@ -73,15 +126,41 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 	const cleanup = () => { for (const effect of mountedEffects.values()) effect.cleanup?.(); mountedEffects.clear(); };
 	render(); commitEffects();
 	const tick = async () => { for (const timer of [...intervals.values()]) if (timer.ms === 1500) await timer.fn(); };
+	const runIntervals = async (ms, rounds = 1) => {
+		for (let round = 0; round < rounds; round++) {
+			for (const timer of [...intervals.values()]) if (timer.ms === ms) await timer.fn();
+		}
+	};
+	const runTimeouts = async (ms) => {
+		for (const [id, timer] of [...timeouts.entries()]) {
+			if (timer.ms !== ms) continue;
+			timeouts.delete(id);
+			await timer.fn();
+		}
+	};
+	const setLocale = (next) => {
+		activeLocale = next;
+		localeRevision += 1;
+		for (const listener of [...localeListeners]) listener();
+	};
 	return {
-		set(next) { data = next; }, advance(ms) { now += ms; }, tick, render, cleanup, storage,
+		set(next) { data = next; }, advance(ms) { now += ms; }, tick, runIntervals, runTimeouts, setLocale, render, cleanup, storage,
+		locale,
 		localStorage,
 		get focusRestored() { return document.activeElement === previousFocus; },
 		key(event) { listeners.get("document:keydown")?.(event); },
 		remount() { cleanup(); states.length = refs.length = 0; render(); commitEffects(); },
+		dispose() { for (const fn of pluginCleanups.splice(0)) fn(); },
+		renderIcon(props = {}) { const icon = components.get("icon"); return icon ? icon(props) : null; },
+		get iconComponent() { return components.get("icon") || null; },
 		get calls() { return calls; },
 		get fetched() { return fetched; },
 		get requests() { return requests; },
+		get reloads() { return reloads; },
+		get opened() { return opened; },
+		setBodyText(text) { document.body.innerText = text; },
+		get timeouts() { return [...timeouts.values()].map((timer) => timer.ms); },
+		get intervalMs() { return [...intervals.values()].map((timer) => timer.ms); },
 		async focus() { listeners.get("window:focus")?.(); await new Promise(resolve => setImmediate(resolve)); },
 		async visible() { listeners.get("document:visibilitychange")?.(); await new Promise(resolve => setImmediate(resolve)); },
 		async flush() {
@@ -138,6 +217,19 @@ function findNode(tree, predicate) {
 		return findNode(tree.children, predicate);
 	}
 	return null;
+}
+const buttonByText = (tree, text) => findNode(tree, (node) => node.type === "button" && node.children?.includes(text));
+const jsonResponse = (body) => ({ ok: true, status: 200, json: async () => body });
+async function openPickerAndInstall(page) {
+	const checkButton = buttonByText(page.render(), "检查更新");
+	assert(checkButton, "检查更新按钮存在");
+	await checkButton.props.onClick();
+	await page.flush();
+	await page.flush();
+	const installButton = buttonByText(page.render(), "安装所选版本");
+	assert(installButton, "选版弹窗已加载可安装版本");
+	await installButton.props.onClick();
+	await page.flush();
 }
 
 test("last failure is available after reload and copies separate npm and CLI outcomes", async () => {
@@ -256,7 +348,7 @@ test("covered failures stay out of the surface list but remain in the history me
 	const trigger = findNode(page.render(), node => node.props?.["aria-haspopup"] === "dialog");
 	assert(trigger, "检查更新行末尾仍保留感叹号入口");
 	assert.match(trigger.props["aria-label"], /报错历史（1 条）/);
-	assert.doesNotMatch(trigger.props.className, /dsh-about-bang-btn-idle/);
+	assert.match(trigger.props.className, /dsh-about-bang-btn-idle/, "全部记录都已覆盖时感叹号退成中性色");
 	const bang = findNode(page.render(), node => node.props?.className === "dsh-about-bang");
 	assert(bang);
 	assert.match(JSON.stringify(bang), /旧版本的 npm 安装超时/, "悬停预览应包含全部历史");
@@ -299,7 +391,7 @@ test("current error history is displayed and opens its diagnostics", async () =>
 	assert.doesNotMatch(trigger.props.className, /dsh-about-bang-btn-idle/);
 	const bang = findNode(page.render(), node => node.props?.className === "dsh-about-bang");
 	assert(bang);
-	assert.match(JSON.stringify(bang), /点击感叹号查看全部/, "悬停预览内容随触发器一起渲染");
+	assert.match(JSON.stringify(bang), /点击感叹号查看报错历史/, "悬停预览内容随触发器一起渲染");
 	const panel = findNode(page.render(), node => node.props?.className?.includes("dsh-about-history-panel"));
 	assert(panel, "报错历史列表常驻在检查更新与版本更新记录之间");
 	const detail = findNode(page.render(), node => node.type === "button" && node.children?.includes("详情"));
@@ -465,6 +557,64 @@ test("no platform support notice is rendered on any host platform", async () => 
 	}
 });
 
+test("about page keeps only 平台 / 当前版本 / 插件版本 rows and moves author beside the GitHub icon", async () => {
+	const page = mountStatus(undefined, {
+		mountDescribe: true,
+		mountPlugin: true,
+		describe: { ok: true, platform: "linux x64", version: "0.3.0-rc.3", webVersion: "0.3.0-rc.3", node: "v24.24.0", nonce: "fixture" },
+		pluginInfo: { ok: true, version: "2.0.7", latest: "2.0.7", newest: "2.0.7", updateAvailable: false, installMode: "npm", profile: "web", source: "npm" }
+	});
+	await page.flush();
+	await page.flush();
+	await page.flush();
+	const textOf = (node) => typeof node === "string" ? node : Array.isArray(node) ? node.map(textOf).join("") : node && typeof node === "object" ? textOf(node.children) : "";
+	const collectRows = (node, rows = []) => {
+		if (Array.isArray(node)) { node.forEach((child) => collectRows(child, rows)); return rows; }
+		if (!node || typeof node !== "object") return rows;
+		if (node.props?.className === "dsh-about-row") rows.push(textOf(findNode(node, (child) => child.type === "dt")));
+		collectRows(node.children, rows);
+		return rows;
+	};
+	const tree = page.render();
+	assert.deepEqual(collectRows(tree), ["平台", "当前版本", "插件版本"], "只保留平台 / 当前版本 / 插件版本三行");
+	const rowsNode = findNode(tree, (node) => node.props?.className === "dsh-about-rows");
+	assert.equal(findNode(rowsNode, (node) => node.type === "a" && node.props?.href === "https://github.com/YannZhou"), null, "作者不再是版本信息行里的一行");
+
+	const actions = findNode(tree, (node) => node.props?.className === "dsh-about-hero-actions");
+	assert(actions, "右上角存在作者 + GitHub 图标的容器");
+	const hero = findNode(tree, (node) => node.props?.className === "dsh-about-hero");
+	assert.equal(hero.children[hero.children.length - 1], actions, "作者 + GitHub 图标位于 hero 右上角");
+	assert.equal(actions.children.length, 2, "右上角只有作者署名与 GitHub 图标两个入口");
+	const [authorLink, githubLink] = actions.children;
+	assert.equal(authorLink.type, "a");
+	assert.equal(authorLink.props.className, "dsh-about-author");
+	assert.equal(authorLink.props.href, "https://github.com/YannZhou");
+	assert.equal(authorLink.props.target, "_blank");
+	assert.equal(authorLink.props.rel, "noreferrer");
+	assert.match(textOf(authorLink), /^@YannZhou$/);
+	assert.equal(authorLink.props.title, "作者 @YannZhou · 在 GitHub 打开主页");
+	assert.equal(authorLink.props["aria-label"], "作者 @YannZhou · 在 GitHub 打开主页");
+	assert.equal(githubLink.props.className, "dsh-about-gh");
+	assert.equal(githubLink.props.href, "https://github.com/YannZhou/dsh-about");
+	assert.equal(githubLink.props.target, "_blank");
+	assert.equal(githubLink.props.rel, "noreferrer");
+	assert.equal(githubLink.props.title, "GitHub · dsh-about 项目主页");
+	assert.equal(githubLink.props["aria-label"], "在 GitHub 打开项目主页");
+
+	// 作者与 GitHub 图标的文案走 i18n；英文下三行标签与作者提示同步切换。
+	page.setLocale("en");
+	await page.flush();
+	const englishTree = page.render();
+	assert.deepEqual(collectRows(englishTree), ["Platform", "Current version", "Plugin version"]);
+	const englishActions = findNode(englishTree, (node) => node.props?.className === "dsh-about-hero-actions");
+	const [englishAuthor, englishGithub] = englishActions.children;
+	assert.equal(englishAuthor.props["aria-label"], "Author @YannZhou · Open GitHub profile");
+	assert.equal(englishAuthor.props.title, "Author @YannZhou · Open GitHub profile");
+	assert.equal(englishGithub.props.title, "GitHub · dsh-about project page");
+	assert.equal(englishGithub.props["aria-label"], "Open the project page on GitHub");
+	page.cleanup();
+});
+
 /* ───────────── 官方打包桌面端：只读「关于」页（desktop.managed=true） ───────────── */
 
 const desktopDescribe = {
@@ -484,7 +634,7 @@ test("desktop managed: no check/install affordance, one-line management note onl
 	assert.equal(findNode(tree, node => node.type === "button" && node.children?.includes("检查更新")), null, "桌面端不渲染检查更新按钮");
 	assert.equal(findNode(tree, node => node.type === "button" && node.children?.includes("选择版本安装")), null, "桌面端不渲染选择版本安装按钮");
 	assert.equal(findNode(tree, node => node.props?.className?.includes("dsh-about-update-line") && JSON.stringify(node).includes("点「检查更新」")), null);
-	assert.match(text, /检测到当前环境为桌面应用，更新由桌面应用管理/, "作者行下方只有一行说明（与上面各行同款分隔线单开一行）");
+	assert.match(text, /检测到当前环境为桌面应用，更新由桌面应用管理/, "版本信息行下方只有一行说明（与上面各行同款分隔线单开一行）");
 	assert(findNode(tree, node => node.props?.className?.includes("dsh-about-desktop-note")), "桌面端说明行独立成行");
 	assert.match(text, /（随桌面应用更新）/, "版本行仍标注随桌面应用更新");
 	// v2.0.5：整块「桌面应用管理」卡片、页底小字、更新源与历史失败诊断都不再出现。
@@ -684,5 +834,356 @@ test("desktop managed: historical failure diagnostics are not rendered at all", 
 	assert.doesNotMatch(JSON.stringify(tree), /fixture history entry/);
 	assert.equal(findNode(tree, node => node.props?.className?.includes("dsh-about-history")), null);
 	assert.equal(findNode(tree, node => node.type === "button" && node.children?.includes("检查更新")), null);
+	page.cleanup();
+});
+
+/* ───────────── 升级期白屏自救守卫 ───────────── */
+
+test("white-screen guard requires both the target version and a new host nonce before reloading", async () => {
+	const describe = { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce" };
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe,
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		handleFetch: async (url) => {
+			if (url.endsWith("/update")) return new Promise(() => {});
+			return undefined;
+		}
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	const stored = page.storage.get("dsh-about-white-screen-guard");
+	assert(stored, "布防状态写入 sessionStorage");
+	assert.match(stored, /"targetVersion":"2\.0\.0"/);
+	assert.match(stored, /"fromNonce":"old-nonce"/);
+	page.setBodyText("");
+	await page.runIntervals(1000, 2);
+
+	describe.version = "2.0.0";
+	describe.nonce = "old-nonce";
+	await page.runIntervals(2000);
+	assert.equal(page.reloads, 0, "目标版本相同但 nonce 未变（旧进程仍在应答）不得刷新");
+
+	describe.version = "1.0.0";
+	describe.nonce = "new-nonce";
+	await page.runIntervals(2000);
+	assert.equal(page.reloads, 0, "nonce 变了但版本不是目标版本不得刷新");
+
+	describe.version = "2.0.0";
+	describe.nonce = "new-nonce";
+	await page.runIntervals(2000);
+	assert.equal(page.reloads, 1, "确认新进程后才刷新");
+	assert(page.storage.get("dsh-about-white-screen-guard"), "reload 前不得丢掉持久化自救入口");
+	page.dispose();
+	assert.equal(page.storage.has("dsh-about-white-screen-guard"), false, "插件卸载时 disarm 并清理持久化状态");
+	page.cleanup();
+});
+
+test("white-screen guard resets after the page recovers and clears storage when the new process is healthy", async () => {
+	const describe = { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce" };
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe,
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		handleFetch: async (url) => {
+			if (url.endsWith("/update")) return new Promise(() => {});
+			return undefined;
+		}
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	page.setBodyText("");
+	await page.runIntervals(1000, 2);
+	page.setBodyText("recovered");
+	await page.runIntervals(1000, 1);
+	describe.version = "2.0.0";
+	describe.nonce = "new-nonce";
+	await page.runIntervals(2000);
+	assert.equal(page.reloads, 0, "页面已恢复非空且新进程已就绪时不应刷新");
+	assert.equal(page.storage.has("dsh-about-white-screen-guard"), false, "健康的升级完成页面应清理守卫状态");
+	page.cleanup();
+});
+
+/* ───────────── /update-status 超时与后台任务 ───────────── */
+
+test("/update-status failures reset a stuck update dialog after the grace period", async () => {
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce" },
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		updateResponse: { accepted: true, id: "job-timeout", hostNonce: "old-nonce", version: "2.0.0" },
+		handleFetch: async (url) => {
+			if (url.endsWith("/update-status")) throw new Error("offline");
+			return undefined;
+		}
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	assert(page.storage.get("dsh-about-white-screen-guard"));
+	for (let i = 0; i < 100; i++) {
+		page.advance(1500);
+		await page.tick();
+	}
+	await page.flush();
+	const tree = JSON.stringify(page.render());
+	assert.match(tree, /无法连接后台更新任务，请刷新页面后重试/);
+	assert.doesNotMatch(tree, /正在更新到 v/);
+	assert.equal(page.storage.has("dsh-about-white-screen-guard"), false, "终止性失败必须解除白屏守卫");
+	page.cleanup();
+});
+
+test("background in-progress update resets stale manual-restart and success flags", async () => {
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce" },
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		updateResponse: { ok: true, version: "2.0.0", restarting: false }
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	await page.flush();
+	assert.match(JSON.stringify(page.render()), /安装成功，需要手动重启/);
+	page.set({ ok: true, id: "bg-job", kind: "dsh", target: "2.0.0", inProgress: true, stage: "preflight", hostNonce: "old-nonce" });
+	page.advance(16000);
+	await page.tick();
+	await page.flush();
+	const tree = JSON.stringify(page.render());
+	assert.doesNotMatch(tree, /安装成功，需要手动重启/);
+	assert.match(tree, /正在隔离预检 v2\.0\.0/);
+	page.cleanup();
+});
+
+test("reselecting a version after a background failure loads /versions when it was never loaded", async () => {
+	const seededSession = new Map([["dsh-about-update-job", JSON.stringify({ id: "bg-fail", version: "2.0.0" })]]);
+	const page = mountStatus({
+		ok: true, id: "bg-fail", kind: "dsh", target: "2.0.0", inProgress: false,
+		result: { ok: false, error: "background failure", out: "", checks: [] }
+	}, {
+		mountDescribe: true,
+		sessionStorage: seededSession,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] }
+	});
+	await page.flush();
+	await page.flush();
+	const reselect = buttonByText(page.render(), "重选版本");
+	assert(reselect, "后台失败进入错误视图");
+	await reselect.props.onClick();
+	await page.flush();
+	assert(page.requests.some((entry) => entry.url.endsWith("/versions")), "重选版本前补拉 /versions");
+	assert.match(JSON.stringify(page.render()), /v2\.0\.0/);
+	page.cleanup();
+});
+
+/* ───────────── 设备码授权 ───────────── */
+
+test("device authorization stops waiting when the host reports an idle session", async () => {
+	const page = mountStatus(undefined, {
+		handleFetch: async (url) => {
+			if (url.endsWith("/auth-device/start")) return jsonResponse({
+				ok: true, userCode: "ABCD-EFGH", verificationUri: "https://github.com/login/device",
+				expiresIn: 900, intervalMs: 5000
+			});
+			if (url.endsWith("/auth-device/poll")) return jsonResponse({ ok: true, state: "idle" });
+			return undefined;
+		}
+	});
+	await page.flush();
+	const online = buttonByText(page.render(), "在线认证");
+	assert(online);
+	await online.props.onClick();
+	await page.flush();
+	const start = buttonByText(page.render(), "开始认证");
+	assert(start);
+	await start.props.onClick();
+	await page.flush();
+	await page.flush();
+	assert.match(JSON.stringify(page.render()), /等待授权…/);
+	assert(page.intervalMs.includes(3000), "device poll interval mounted: " + JSON.stringify(page.intervalMs));
+	await page.runIntervals(3000);
+	await page.flush();
+	const tree = JSON.stringify(page.render());
+	assert.match(tree, /授权会话已失效，请重新开始认证/);
+	assert.doesNotMatch(tree, /等待授权/);
+	page.cleanup();
+});
+
+/* ───────────── 更新源下拉键盘 / 导航图标槽 / 国际化 ───────────── */
+
+test("source picker labels the combobox and latency buttons do not switch the source on Enter/Space", async () => {
+	const page = mountStatus(undefined, {
+		mountDescribe: true,
+		mountSource: true,
+		source: {
+			ok: true, current: "official", resolvedHost: "https://registry.npmjs.org/",
+			sources: [
+				{ id: "official", label: "官方源", host: "https://registry.npmjs.org/" },
+				{ id: "npmmirror", label: "镜像源", host: "https://registry.npmmirror.com/" }
+			]
+		}
+	});
+	await page.flush();
+	await page.flush();
+	const tree = page.render();
+	const combobox = findNode(tree, node => node.props?.role === "combobox");
+	assert(combobox, "更新源下拉触发器存在");
+	assert.equal(combobox.props["aria-labelledby"], "dsh-about-source-label");
+	assert(findNode(tree, node => node.props?.id === "dsh-about-source-label"), "combobox 的可见标签存在");
+	await combobox.props.onClick();
+	await page.flush();
+	const option = findNode(page.render(), node => node.props?.role === "option" && JSON.stringify(node).includes("镜像源"));
+	assert(option);
+	const latencyButton = findNode(option, node => node.type === "button");
+	assert(latencyButton);
+	let prevented = false;
+	option.props.onKeyDown({
+		key: "Enter",
+		target: latencyButton,
+		currentTarget: option,
+		preventDefault() { prevented = true; }
+	});
+	await page.flush();
+	assert.equal(prevented, false, "内部检测按钮的键盘事件不应被选项行拦截");
+	assert.equal(page.requests.filter(entry => entry.url.endsWith("/source") && entry.init?.method === "POST").length, 0, "不应对非当前源误触发切换");
+	page.cleanup();
+});
+
+test("settings.section.icon replaces DOM nav dots and hosts without the icon slot still work", async () => {
+	const source = fs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+	assert.doesNotMatch(source, /createNavDot|navDotCtl|dsh-about-navdot/);
+	const page = mountStatus(undefined, { mountDescribe: true });
+	await page.flush();
+	await page.flush();
+	assert.equal(typeof page.iconComponent, "function", "settings.section.icon 槽已注册");
+	assert(buttonByText(page.render(), "检查更新"));
+	const oldHost = mountStatus(undefined, { mountDescribe: true, noIconSlot: true });
+	await oldHost.flush();
+	await oldHost.flush();
+	assert.equal(oldHost.iconComponent, null);
+	assert(buttonByText(oldHost.render(), "检查更新"), "旧宿主缺少 icon 槽时主面板仍正常渲染");
+	page.cleanup();
+	oldHost.cleanup();
+});
+
+test("client locale dictionaries drive visible UI and language switches re-render the panel", async () => {
+	const page = mountStatus(undefined, { mountDescribe: true });
+	await page.flush();
+	await page.flush();
+	assert.match(JSON.stringify(page.render()), /检查更新/);
+	page.setLocale("en");
+	await page.flush();
+	const english = JSON.stringify(page.render());
+	assert.match(english, /Check for updates/);
+	assert.doesNotMatch(english, /检查更新/);
+	assert.match(english, /Platform/);
+	page.setLocale("zh");
+	await page.flush();
+	assert.match(JSON.stringify(page.render()), /检查更新/);
+	page.cleanup();
+});
+
+test("window.open falls back to the fixed GitHub device page for non-GitHub verification URIs", async () => {
+	const page = mountStatus(undefined, {
+		handleFetch: async (url) => {
+			if (url.endsWith("/auth-device/start")) return jsonResponse({
+				ok: true, userCode: "ABCD-EFGH", verificationUri: "javascript:alert(1)", expiresIn: 900, intervalMs: 5000
+			});
+			return undefined;
+		}
+	});
+	await page.flush();
+	const online = buttonByText(page.render(), "在线认证");
+	await online.props.onClick();
+	await page.flush();
+	const start = buttonByText(page.render(), "开始认证");
+	await start.props.onClick();
+	await page.flush();
+	await page.flush();
+	const openButton = buttonByText(page.render(), "打开授权页");
+	assert(openButton);
+	await openButton.props.onClick();
+	assert.equal(page.opened.length, 1);
+	assert.equal(page.opened[0].url, "https://github.com/login/device");
+	page.cleanup();
+});
+
+test("/update request failures immediately reset the install state and disarm the guard", async () => {
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce" },
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		handleFetch: async (url) => {
+			if (url.endsWith("/update")) throw new Error("connection lost");
+			return undefined;
+		}
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	await page.flush();
+	const tree = JSON.stringify(page.render());
+	assert.match(tree, /更新请求失败：connection lost/);
+	assert.doesNotMatch(tree, /正在更新到 v/);
+	assert.equal(page.storage.has("dsh-about-white-screen-guard"), false);
+	page.cleanup();
+});
+
+test("an unconfirmed /update request times out after 90 seconds and releases the dialog", async () => {
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce" },
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		handleFetch: async (url) => {
+			if (url.endsWith("/update")) return new Promise(() => {});
+			return undefined;
+		}
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	assert(page.storage.get("dsh-about-white-screen-guard"));
+	await page.runTimeouts(90000);
+	await page.flush();
+	const tree = JSON.stringify(page.render());
+	assert.match(tree, /未能确认后台更新任务，请重试/);
+	assert.doesNotMatch(tree, /正在更新到 v/);
+	assert.equal(page.storage.has("dsh-about-white-screen-guard"), false);
+	page.cleanup();
+});
+
+test("device authorization expiry is enforced on the client even without a host response", async () => {
+	const page = mountStatus(undefined, {
+		handleFetch: async (url) => {
+			if (url.endsWith("/auth-device/start")) return jsonResponse({
+				ok: true, userCode: "ABCD-EFGH", verificationUri: "https://github.com/login/device",
+				expiresIn: 1, intervalMs: 5000
+			});
+			if (url.endsWith("/auth-device/poll")) return jsonResponse({ ok: true, state: "authorization_pending" });
+			return undefined;
+		}
+	});
+	await page.flush();
+	const online = buttonByText(page.render(), "在线认证");
+	await online.props.onClick();
+	await page.flush();
+	const start = buttonByText(page.render(), "开始认证");
+	await start.props.onClick();
+	await page.flush();
+	await page.flush();
+	page.advance(2000);
+	await page.runIntervals(3000);
+	await page.flush();
+	assert.match(JSON.stringify(page.render()), /授权码已过期（有效期 15 分钟），请重新认证/);
+	assert.doesNotMatch(JSON.stringify(page.render()), /等待授权/);
 	page.cleanup();
 });

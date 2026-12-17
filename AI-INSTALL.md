@@ -26,7 +26,7 @@ DeepSeek Harness installation and verify activation.
 
 ```sh
 dsh --version          # 必须成功。失败 → 先装 DeepSeek Harness：npm install -g @deepseek-ai/dsh
-node --version         # 需要 Node ≥ 18（fetch/AbortSignal 可用）
+node --version         # 需满足所装 DSH 的 Node 要求（如 DSH 0.3.0-rc.2 要求 ^24.22.3 || >=26.13.1）
 pnpm --version         # dsh plugin 依赖 pnpm；缺失 → npm install -g pnpm
 ```
 
@@ -50,8 +50,8 @@ ls "$PLUGIN_DIR"                 # 应包含 package.json、cordis.patch.yml、l
 
 ## 3. 安装 bundle / Install the bundle
 
-在 `$PLUGIN_DIR` 的**父目录**执行（关键：不要把 `add` 的路径指向仓库目录自身所在的
-父目录根，而应指向本仓库目录这一级）：
+在 `$PLUGIN_DIR` 的**父目录**执行，并把 `add` 的路径指向本仓库目录本身（不要指向
+仓库目录的父目录）：
 
 ```sh
 cd "$(dirname "$PLUGIN_DIR")"
@@ -102,7 +102,7 @@ node -e "const p=require('$PLUGIN_DIR/package.json'); console.log(p.dsh.client.p
 
 1. 重启它（AI 通常应先询问人类是否允许重启，或由人类手动重启）。
 2. 浏览器打开 http://127.0.0.1:3080（或实际端口），进入 **设置 → 关于**：
-   - 应看到 DeepSeek 图标、产品名、当前版本 / 平台 / 项目主页；
+   - 应看到 DeepSeek 图标、产品名、平台 / 当前版本 / 插件版本，右上角为作者署名（@YannZhou）与项目主页图标；
    - 点「检查更新」：显示“已是最新版本 vX”或“发现新版本 vY（latest 稳定版 / next 预览版）”；
    - 「版本更新记录」区域应列出官方 GitHub 最新 Releases。
 
@@ -123,10 +123,7 @@ dsh plugin --profile web remove dsh-about
 
 移除后配置树不再含对应 dsh-about 行；浏览器刷新后「关于」分区消失。
 
-> 运行期数据（`$DSH_HOME/dsh-about`、`$DSH_HOME/dsh-watchdog.log` 等）由包内卸载钩子
-> `scripts/postuninstall.js` 在无人使用且没有更新/恢复/看护任务时清理；其他 profile 的共享数据会保留。pnpm 对 `link:`/本地路径安装可能不执行该钩子，
-> 此时请补跑兜底脚本：POSIX 用 `bash scripts/uninstall.sh`，Windows（默认无 bash）用
-> `node scripts/uninstall.mjs`；两者清理目标与安全判断一致（见仓库 README「卸载」一节）。
+> 当前 npm 7+ 与 pnpm 不会自动执行依赖包的 `postuninstall` 生命周期，`dsh plugin remove` 只是转发给 pnpm，因此卸载后需要手动清理运行期数据（`$DSH_HOME/dsh-about`、日志、锁文件等；它们包含 GitHub token 等）。请在完整项目目录运行清理脚本：POSIX 用 `bash scripts/uninstall.sh`，Windows（默认无 bash）用 `node scripts/uninstall.mjs`；脚本只在无人使用、没有更新/恢复/看护任务时清理，其他 profile 的共享数据会保留（见仓库 README「卸载」一节）。
 
 ## 7. 故障排查 / Troubleshooting
 

@@ -94,6 +94,13 @@ test("Windows runCommand reports an unsuccessful child exit after confirming its
 	assert.match(result.stderr, /expected-error/);
 });
 
+test("Windows runCommand accepts a real exit code of 259 after the Job is stopped", { skip }, async () => {
+	const result = await runCommand(process.execPath, ["-e", "process.exit(259)"], { timeoutMs: 5000 });
+	assert.equal(result.code, 259);
+	assert.equal(result.stopped, true, result.out);
+	assert.equal(result.ok, false);
+});
+
 test("Windows runCommand timeout kills the whole Job before returning", { skip }, async (t) => {
 	const directory = fixture(t);
 	const started = path.join(directory, "started");
@@ -203,4 +210,24 @@ test("Windows helper stdin EOF cancels its Job and detached writers", { skip }, 
 	const count = fs.readFileSync(writes, "utf8").length;
 	await sleep(200);
 	assert.equal(fs.readFileSync(writes, "utf8").length, count, "EOF must stop the detached writer through Job cleanup");
+});
+
+test("POSIX runCommand stops a setsid descendant after the launcher exits", { skip: process.platform === "win32" }, async (t) => {
+	const directory = fixture(t);
+	const started = path.join(directory, "started");
+	const writes = path.join(directory, "writes");
+	const descendant = "const fs=require('node:fs');const [started,writes]=process.argv.slice(1);fs.writeFileSync(started,'ready');const write=()=>fs.appendFileSync(writes,'x');write();setInterval(write,30);";
+	const launcher = [
+		"const fs=require('node:fs');const {spawn}=require('node:child_process');",
+		`const started=${JSON.stringify(started)},writes=${JSON.stringify(writes)};`,
+		`spawn(process.execPath,['-e',${JSON.stringify(descendant)},started,writes],{detached:true,stdio:'ignore'});`,
+		"const deadline=Date.now()+8000;const poll=()=>{if(fs.existsSync(started)){setTimeout(()=>process.exit(0),250);return}if(Date.now()>deadline)process.exit(2);setTimeout(poll,20)};poll();"
+	].join("");
+	const result = await runCommand(process.execPath, ["-e", launcher], { timeoutMs: 12000, killWaitMs: 8000 });
+	assert.equal(result.code, 0, result.out);
+	assert.equal(result.stopped, true, result.out);
+	const writesAfterReturn = fs.readFileSync(writes, "utf8");
+	assert(writesAfterReturn.length > 1, "fixture must prove the detached writer wrote while the launcher was alive");
+	await sleep(200);
+	assert.equal(fs.readFileSync(writes, "utf8"), writesAfterReturn, "setsid descendant must stop before runCommand returns");
 });
