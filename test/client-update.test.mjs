@@ -48,8 +48,19 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 		}
 	};
 	const events = (surface) => ({
-		addEventListener(event, fn) { listeners.set(`${surface}:${event}`, fn); },
-		removeEventListener(event, fn) { if (listeners.get(`${surface}:${event}`) === fn) listeners.delete(`${surface}:${event}`); }
+		addEventListener(event, fn) {
+			const key = `${surface}:${event}`;
+			if (!listeners.has(key)) listeners.set(key, []);
+			listeners.get(key).push(fn);
+		},
+		removeEventListener(event, fn) {
+			const key = `${surface}:${event}`;
+			const registered = listeners.get(key);
+			if (!registered) return;
+			const index = registered.indexOf(fn);
+			if (index >= 0) registered.splice(index, 1);
+			if (registered.length === 0) listeners.delete(key);
+		}
 	});
 	const document = { ...events("document"), activeElement: previousFocus, visibilityState: "visible", body: { innerText: "fixture" }, querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild() {} } };
 	const windowObject = {
@@ -87,6 +98,11 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 				if (custom !== undefined) return custom;
 			}
 			if (url.endsWith("/describe")) return okResponse(options.describe || { ok: true, platform: options.platform, version: "1.0.0", nonce: "old-nonce" });
+			if (url.includes("/ready")) {
+				const ready = typeof options.ready === "function" ? await options.ready(String(url)) : options.ready;
+				if (ready === "missing") return okResponse({ ok: false, error: "not found" }, { ok: false, status: 404 });
+				if (ready !== undefined) return okResponse(ready);
+			}
 			if (url.endsWith("/failure-history")) return okResponse(options.failureHistory || { ok: true, failures: [] });
 			// 新增的可按 URL 指定响应的端点（桌面端只读 / Node 兼容性 / 插件自更新回归用）。
 			if (options.releases && url.includes("/releases")) return okResponse(options.releases);
@@ -96,6 +112,7 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 			if (options.pluginUpdateResult && url.endsWith("/plugin-update")) return okResponse(options.pluginUpdateResult);
 			if (options.updateResponse !== undefined && url.endsWith("/update")) return okResponse(options.updateResponse);
 			if (options.source !== undefined && url.endsWith("/source")) return okResponse(options.source);
+			if (options.compatibility !== undefined && url.endsWith("/compatibility")) return okResponse(options.compatibility);
 			calls++; return okResponse(data);
 		},
 		setInterval(fn, ms) { const id = ++timerId; intervals.set(id, { fn, ms }); return id; },
@@ -115,7 +132,7 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 			const source = effect.fn.toString();
 			// 组件现在等 /describe 落地后才决定 npm/桌面分支；测试默认也挂载 describe，
 			// 避免在「未知态」下断言更新区（真实页面同样会先拿 describe）。
-			const selected = source.includes('ENDPOINT + "/describe"') || source.includes('"/update-status"') || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen") || source.includes("locale.subscribe") || source.includes('"/auth-device/poll"') || source.includes("pluginUpdateStore.set(pluginHasUpdate)") || (options.mountReleases && source.includes('"/releases"')) || (options.mountPlugin && source.includes("loadPluginInfo(false)")) || (options.mountSource && source.includes('"/source"'));
+			const selected = source.includes('ENDPOINT + "/describe"') || source.includes('"/update-status"') || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen") || source.includes("locale.subscribe") || source.includes('"/auth-device/poll"') || source.includes("pluginUpdateStore.set(pluginHasUpdate)") || source.includes("subscribeRestartWatch") || (options.mountReleases && source.includes('"/releases"')) || (options.mountPlugin && source.includes("loadPluginInfo(false)")) || (options.mountSource && source.includes('"/source"')) || (options.mountCompatibility && source.includes('"/compatibility"'));
 			if (!selected) continue;
 			const previous = mountedEffects.get(index);
 			if (previous && effect.deps?.every((value, i) => Object.is(value, previous.deps?.[i]))) continue;
@@ -148,7 +165,7 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 		locale,
 		localStorage,
 		get focusRestored() { return document.activeElement === previousFocus; },
-		key(event) { listeners.get("document:keydown")?.(event); },
+		key(event) { for (const fn of [...(listeners.get("document:keydown") ?? [])]) fn(event); },
 		remount() { cleanup(); states.length = refs.length = 0; render(); commitEffects(); },
 		dispose() { for (const fn of pluginCleanups.splice(0)) fn(); },
 		renderIcon(props = {}) { const icon = components.get("icon"); return icon ? icon(props) : null; },
@@ -161,8 +178,8 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 		setBodyText(text) { document.body.innerText = text; },
 		get timeouts() { return [...timeouts.values()].map((timer) => timer.ms); },
 		get intervalMs() { return [...intervals.values()].map((timer) => timer.ms); },
-		async focus() { listeners.get("window:focus")?.(); await new Promise(resolve => setImmediate(resolve)); },
-		async visible() { listeners.get("document:visibilitychange")?.(); await new Promise(resolve => setImmediate(resolve)); },
+		async focus() { for (const fn of [...(listeners.get("window:focus") ?? [])]) fn(); await new Promise(resolve => setImmediate(resolve)); },
+		async visible() { for (const fn of [...(listeners.get("document:visibilitychange") ?? [])]) fn(); await new Promise(resolve => setImmediate(resolve)); },
 		async flush() {
 			// 组件现在要等 /describe 落地后才启动更新状态轮询；轮询本身是异步的，
 			// 因此 flush 要跨多个 macrotask，直到连续两轮没有新状态再返回。
@@ -184,7 +201,7 @@ test("an idle page discovers another tab's update and resumes fast polling", asy
 	page.set({ ok: true, id: "external-job", kind: "dsh", target: "2.0.0", inProgress: true, stage: "installing" });
 	page.advance(1500); await page.tick(); assert.equal(page.calls, 1, "idle polling should be throttled");
 	page.advance(15000); await page.tick();
-	assert.equal(JSON.parse(page.storage.get("dsh-about-update-job")).id, "external-job");
+	assert.equal(page.storage.has("dsh-about-update-job"), false, "非发起标签页只观察进度，不写任务标记、不接管刷新");
 	page.advance(1500); await page.tick(); assert.equal(page.calls, 3, "active updates should poll every tick");
 	page.set({ ok: true, id: "external-job", kind: "dsh", target: "2.0.0", inProgress: false, result: { ok: false, error: "fixture rollback", out: "restored" } });
 	await page.tick(); assert(!page.storage.has("dsh-about-update-job"));
@@ -198,6 +215,33 @@ test("focus and visibility refresh immediately and unsubscribe on unmount", asyn
 	await page.visible(); assert.equal(page.calls, 3);
 	page.cleanup(); await page.focus(); await page.visible(); await page.tick();
 	assert.equal(page.calls, 3);
+});
+
+test("compatibility warnings refresh on focus and clear after plugins are fixed", async () => {
+	let warningActive = true;
+	const page = mountStatus(undefined, {
+		mountCompatibility: true,
+		handleFetch: async (url) => {
+			if (!url.endsWith("/compatibility")) return undefined;
+			return {
+				ok: true, status: 200,
+				json: async () => ({
+					ok: true,
+					warnings: warningActive
+						? [{ profile: "web", plugin: "dsh-joi-channel-theme", version: "0.2.4", mismatches: ["@deepseek-ai/dsh-settings: needs ^0.1.7-rc.1, has 0.4.0-alpha.1"] }]
+						: []
+				})
+			};
+		}
+	});
+	await page.flush();
+	assert.match(JSON.stringify(page.render()), /已安装插件存在兼容性提示/);
+	warningActive = false;
+	await page.focus();
+	await page.flush();
+	assert.doesNotMatch(JSON.stringify(page.render()), /已安装插件存在兼容性提示/);
+	assert.equal(page.fetched.filter((url) => url.endsWith("/compatibility")).length, 2);
+	page.cleanup();
 });
 
 test("plugin recovery errors are displayed in the plugin dialog", async () => {
@@ -839,11 +883,15 @@ test("desktop managed: historical failure diagnostics are not rendered at all", 
 
 /* ───────────── 升级期白屏自救守卫 ───────────── */
 
-test("white-screen guard requires both the target version and a new host nonce before reloading", async () => {
-	const describe = { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce" };
+test("restart watchdog reloads a healthy page only after the host confirms the new version is live", async () => {
+	// 回归：旧实现只在页面**崩成空白**时才刷新，页面健康时反而收摊 —— 于是
+	// 「更新装好、服务已重启，但界面不刷新」成为最常见的那条路径。
+	const describe = { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", startedAt: 5000 };
+	let readyReply = { ok: true, ready: false, reason: "old-process", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 };
 	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
 		mountDescribe: true,
 		describe,
+		ready: () => readyReply,
 		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
 		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
 		handleFetch: async (url) => {
@@ -854,38 +902,75 @@ test("white-screen guard requires both the target version and a new host nonce b
 	await page.flush();
 	await page.flush();
 	await openPickerAndInstall(page);
-	const stored = page.storage.get("dsh-about-white-screen-guard");
-	assert(stored, "布防状态写入 sessionStorage");
+	const stored = page.storage.get("dsh-about-reload-watch");
+	assert(stored, "布防状态写入 sessionStorage（按标签页隔离）");
 	assert.match(stored, /"targetVersion":"2\.0\.0"/);
 	assert.match(stored, /"fromNonce":"old-nonce"/);
-	page.setBodyText("");
+	// 页面保持健康（非空白）：新逻辑同样必须刷新（旧实现只在空白页才刷）。
+	page.advance(10000); // 本页已打开 10s，而宿主进程只运行了 5s → 页面由旧进程发出
 	await page.runIntervals(1000, 2);
+	await page.flush();
+	assert.equal(page.reloads, 0, "宿主尚未确认就绪时不得刷新");
 
-	describe.version = "2.0.0";
-	describe.nonce = "old-nonce";
-	await page.runIntervals(2000);
-	assert.equal(page.reloads, 0, "目标版本相同但 nonce 未变（旧进程仍在应答）不得刷新");
+	// 旧进程仍在应答（nonce 未变）→ 不刷新
+	readyReply = { ok: true, ready: false, reason: "old-process", version: "2.0.0", nonce: "old-nonce", uptimeMs: 5000 };
+	await page.runIntervals(1000, 2);
+	await page.flush();
+	assert.equal(page.reloads, 0, "nonce 未变（旧进程仍在应答）不得刷新");
 
-	describe.version = "1.0.0";
-	describe.nonce = "new-nonce";
-	await page.runIntervals(2000);
-	assert.equal(page.reloads, 0, "nonce 变了但版本不是目标版本不得刷新");
+	// 版本已落盘但账本未结账 → 不刷新
+	readyReply = { ok: true, ready: false, reason: "not-finalized", version: "2.0.0", nonce: "new-nonce", uptimeMs: 5000 };
+	await page.runIntervals(1000, 2);
+	await page.flush();
+	assert.equal(page.reloads, 0, "账本未结账时不得刷新");
 
-	describe.version = "2.0.0";
-	describe.nonce = "new-nonce";
-	await page.runIntervals(2000);
-	assert.equal(page.reloads, 1, "确认新进程后才刷新");
-	assert(page.storage.get("dsh-about-white-screen-guard"), "reload 前不得丢掉持久化自救入口");
+	// 三条件齐备 → 刷新，且只刷一次
+	readyReply = { ok: true, ready: true, reason: "ok", version: "2.0.0", nonce: "new-nonce", uptimeMs: 5000 };
+	await page.runIntervals(1000, 1);
+	await page.flush();
+	assert.equal(page.reloads, 1, "确认新进程后就绪即刷新");
+	const afterReload = JSON.parse(page.storage.get("dsh-about-reload-watch"));
+	assert.equal(afterReload.reloadedForNonce, "new-nonce", "刷新前记录目标进程，供新页面收尾");
+	assert.equal(afterReload.reloads, 1);
+	await page.runIntervals(1000, 5);
+	await page.flush();
+	assert.equal(page.reloads, 1, "刷新后不得再次刷新（无循环）");
 	page.dispose();
-	assert.equal(page.storage.has("dsh-about-white-screen-guard"), false, "插件卸载时 disarm 并清理持久化状态");
+	assert.equal(page.storage.has("dsh-about-reload-watch"), false, "插件卸载时解除布防并清理持久化状态");
 	page.cleanup();
 });
 
-test("white-screen guard resets after the page recovers and clears storage when the new process is healthy", async () => {
-	const describe = { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce" };
+test("restart watchdog never re-reloads a page that was already served by the new process", async () => {
+	// 回归：手动刷新后打开「关于」又弹“正在重启”、等一会儿再刷一次。
+	// 判据：本页加载时刻晚于新进程启动时刻 ⇒ 这个页面本身就是新版 bundle，只收摊不刷新。
+	// 模拟「上一次更新布防过、随后手动刷新」留下的记录：必须在 apply() 之前就存在，
+	// 因为 restoreWhiteScreenGuard() 是在插件加载时读取的。
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "2.0.0", nonce: "new-nonce", uptimeMs: 5000 },
+		ready: { ok: true, ready: true, reason: "ok", version: "2.0.0", nonce: "new-nonce", uptimeMs: 5000 },
+		check: { ok: true, updateAvailable: false, current: "2.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		sessionStorage: new Map([["dsh-about-reload-watch", JSON.stringify({
+			kind: "dsh", targetVersion: "2.0.0", fromNonce: "old-nonce",
+			armedAt: Date.now() - 5000, reloads: 0, reloadedForNonce: null
+		})]])
+	});
+	await page.flush();
+	await page.flush();
+	await page.runIntervals(1000, 3);
+	await page.flush();
+	assert.equal(page.reloads, 0, "页面已由新进程提供时不得再刷新一次");
+	assert.equal(page.storage.has("dsh-about-reload-watch"), false, "确认无需刷新后清理布防记录");
+	page.cleanup();
+});
+
+test("restart watchdog falls back to /describe on hosts without /ready", async () => {
+	// 升级后的第一次更新：新客户端 + 旧宿主（没有 /ready），必须回退旧口径而不是永远等。
+	const describe = { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 };
 	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
 		mountDescribe: true,
 		describe,
+		ready: "missing",
 		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
 		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
 		handleFetch: async (url) => {
@@ -896,24 +981,97 @@ test("white-screen guard resets after the page recovers and clears storage when 
 	await page.flush();
 	await page.flush();
 	await openPickerAndInstall(page);
-	page.setBodyText("");
+	page.advance(10000);
 	await page.runIntervals(1000, 2);
-	page.setBodyText("recovered");
-	await page.runIntervals(1000, 1);
+	await page.flush();
+	assert.equal(page.reloads, 0, "旧宿主仍在应答时不得刷新");
 	describe.version = "2.0.0";
 	describe.nonce = "new-nonce";
-	await page.runIntervals(2000);
-	assert.equal(page.reloads, 0, "页面已恢复非空且新进程已就绪时不应刷新");
-	assert.equal(page.storage.has("dsh-about-white-screen-guard"), false, "健康的升级完成页面应清理守卫状态");
+	await page.runIntervals(1000, 2);
+	await page.flush();
+	assert.equal(page.reloads, 1, "回退口径下同样要能确认新进程并刷新");
 	page.cleanup();
 });
 
-/* ───────────── /update-status 超时与后台任务 ───────────── */
+test("restart watchdog judges page freshness by duration, not by comparing two clocks", async () => {
+	// 浏览器与宿主时钟存在漂移时，直接比较 timeOrigin 与 startedAt 会误判；
+	// 这里只比较「页面年龄」与「进程运行时长」两个纯时长。
+	// 场景：页面已打开 60s，新进程只运行 5s ⇒ 页面来自旧进程 ⇒ 必须刷新。
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 },
+		ready: () => ({ ok: true, ready: true, reason: "ok", version: "2.0.0", nonce: "new-nonce", uptimeMs: 5000 }),
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		handleFetch: async (url) => {
+			if (url.endsWith("/update")) return new Promise(() => {});
+			return undefined;
+		}
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	page.advance(60000);
+	await page.runIntervals(1000, 1);
+	await page.flush();
+	assert.equal(page.reloads, 1, "页面比进程老 ⇒ 必须刷新");
+
+	// 反向：页面刚打开（0s），进程已运行 5s ⇒ 页面由新进程发出 ⇒ 不得再刷
+	const fresh = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "2.0.0", nonce: "new-nonce", uptimeMs: 5000 },
+		ready: { ok: true, ready: true, reason: "ok", version: "2.0.0", nonce: "new-nonce", uptimeMs: 5000 },
+		check: { ok: true, updateAvailable: false, current: "2.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		sessionStorage: new Map([["dsh-about-reload-watch", JSON.stringify({
+			kind: "dsh", targetVersion: "2.0.0", fromNonce: "old-nonce",
+			armedAt: Date.now() - 1000, reloads: 0, reloadedForNonce: null
+		})]])
+	});
+	await fresh.flush();
+	await fresh.flush();
+	await fresh.runIntervals(1000, 2);
+	await fresh.flush();
+	assert.equal(fresh.reloads, 0, "页面比进程新 ⇒ 不得刷新");
+	fresh.cleanup();
+	page.cleanup();
+});
+
+test("restart watchdog stops with a manual hint when the host reports the restart was never armed", async () => {
+	const describe = {
+		ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000,
+		restartArmed: false, lastRestartError: "看护脚本不存在"
+	};
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe,
+		ready: "missing",
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		handleFetch: async (url) => {
+			if (url.endsWith("/update")) return new Promise(() => {});
+			return undefined;
+		}
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	await page.runIntervals(1000, 2);
+	await page.flush();
+	await page.flush();
+	const tree = JSON.stringify(page.render());
+	assert.match(tree, /安装成功，需要手动重启/);
+	assert.match(tree, /看护脚本不存在/);
+	assert.equal(page.reloads, 0, "看护未布防时绝不刷新");
+	assert.equal(page.storage.has("dsh-about-reload-watch"), false, "终止性失败必须解除布防");
+	page.cleanup();
+});
 
 test("/update-status failures reset a stuck update dialog after the grace period", async () => {
+	let readyReply = { ok: true, ready: false, reason: "old-process", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 };
 	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
 		mountDescribe: true,
 		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce" },
+		ready: () => readyReply,
 		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
 		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
 		updateResponse: { accepted: true, id: "job-timeout", hostNonce: "old-nonce", version: "2.0.0" },
@@ -925,7 +1083,7 @@ test("/update-status failures reset a stuck update dialog after the grace period
 	await page.flush();
 	await page.flush();
 	await openPickerAndInstall(page);
-	assert(page.storage.get("dsh-about-white-screen-guard"));
+	assert(page.storage.get("dsh-about-reload-watch"));
 	for (let i = 0; i < 100; i++) {
 		page.advance(1500);
 		await page.tick();
@@ -934,7 +1092,12 @@ test("/update-status failures reset a stuck update dialog after the grace period
 	const tree = JSON.stringify(page.render());
 	assert.match(tree, /无法连接后台更新任务，请刷新页面后重试/);
 	assert.doesNotMatch(tree, /正在更新到 v/);
-	assert.equal(page.storage.has("dsh-about-white-screen-guard"), false, "终止性失败必须解除白屏守卫");
+	assert.equal(page.storage.has("dsh-about-reload-watch"), true, "重启期间的断连不能解除 10 分钟看门狗");
+	readyReply = { ok: true, ready: true, reason: "ok", version: "2.0.0", nonce: "new-nonce", uptimeMs: 1000 };
+	page.advance(1000);
+	await page.runIntervals(1000, 2);
+	await page.flush();
+	assert.equal(page.reloads, 1, "新宿主恢复后仍应自动刷新");
 	page.cleanup();
 });
 
@@ -1133,7 +1296,7 @@ test("/update request failures immediately reset the install state and disarm th
 	const tree = JSON.stringify(page.render());
 	assert.match(tree, /更新请求失败：connection lost/);
 	assert.doesNotMatch(tree, /正在更新到 v/);
-	assert.equal(page.storage.has("dsh-about-white-screen-guard"), false);
+	assert.equal(page.storage.has("dsh-about-reload-watch"), false);
 	page.cleanup();
 });
 
@@ -1151,13 +1314,13 @@ test("an unconfirmed /update request times out after 90 seconds and releases the
 	await page.flush();
 	await page.flush();
 	await openPickerAndInstall(page);
-	assert(page.storage.get("dsh-about-white-screen-guard"));
+	assert(page.storage.get("dsh-about-reload-watch"));
 	await page.runTimeouts(90000);
 	await page.flush();
 	const tree = JSON.stringify(page.render());
 	assert.match(tree, /未能确认后台更新任务，请重试/);
 	assert.doesNotMatch(tree, /正在更新到 v/);
-	assert.equal(page.storage.has("dsh-about-white-screen-guard"), false);
+	assert.equal(page.storage.has("dsh-about-reload-watch"), false);
 	page.cleanup();
 });
 
@@ -1185,5 +1348,267 @@ test("device authorization expiry is enforced on the client even without a host 
 	await page.flush();
 	assert.match(JSON.stringify(page.render()), /授权码已过期（有效期 15 分钟），请重新认证/);
 	assert.doesNotMatch(JSON.stringify(page.render()), /等待授权/);
+	page.cleanup();
+});
+
+/* ───────────── 重启/刷新链路回归（attempt、看门狗、旧账本、多标签页） ───────────── */
+
+test("a finalized restart with a leftover job marker is treated as complete, not manual restart", async () => {
+	const page = mountStatus({
+		ok: true, id: "job-done", kind: "dsh", target: "2.0.0", inProgress: false, stage: "installed",
+		nonce: "new-nonce", uptimeMs: 5000, attempt: "attempt-done",
+		result: { ok: true, restarting: false, hostNonce: "old-nonce", restartCompletedNonce: "new-nonce", out: "" }
+	}, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "2.0.0", nonce: "new-nonce", uptimeMs: 5000 },
+		ready: { ok: true, ready: true, reason: "ok", version: "2.0.0", nonce: "new-nonce", uptimeMs: 5000 },
+		sessionStorage: new Map([["dsh-about-update-job", JSON.stringify({ id: "job-done", version: "2.0.0", attempt: "attempt-done" })]])
+	});
+	await page.flush();
+	await page.flush();
+	const text = JSON.stringify(page.render());
+	assert.doesNotMatch(text, /安装成功，需要手动重启/, "账本已结账的完成态不得被误报成自动重启失败");
+	assert.doesNotMatch(text, /正在自动重启/, "已经刷到新宿主后不得 replay 正在重启");
+	assert.equal(page.storage.has("dsh-about-update-job"), false, "完成态应消费掉任务标记");
+	assert.equal(page.reloads, 0);
+	page.cleanup();
+});
+
+test("reopening About during handoff keeps the watchdog and still refreshes the old page", async () => {
+	const describe = { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000, desktop: { managed: false } };
+	let readyReply = { ok: true, ready: false, reason: "old-process", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 };
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe,
+		ready: () => readyReply,
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		updateResponse: { accepted: true, id: "job-remount", hostNonce: "old-nonce", version: "2.0.0" }
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	const watch = JSON.parse(page.storage.get("dsh-about-reload-watch"));
+	assert(watch && watch.attempt, "安装时应写入带 attempt 的布防记录");
+	assert.match(page.requests.find((entry) => entry.url.endsWith("/update")).init.body, /"attempt"/);
+	// 关闭设置面板（组件卸载），模块级看门狗继续。
+	page.cleanup();
+	describe.version = "2.0.0";
+	describe.nonce = "new-nonce";
+	describe.uptimeMs = 1000;
+	readyReply = { ok: true, ready: true, reason: "ok", version: "2.0.0", nonce: "new-nonce", uptimeMs: 1000 };
+	page.set({
+		ok: true, id: "job-remount", kind: "dsh", target: "2.0.0", inProgress: false, nonce: "new-nonce", uptimeMs: 5000,
+		attempt: watch.attempt,
+		result: { ok: true, restarting: false, hostNonce: "old-nonce", restartCompletedNonce: "new-nonce", out: "" }
+	});
+	page.advance(10000);
+	// 重开「关于」：结果已经完成，但当前页面仍是旧宿主加载的，不能撤掉看门狗。
+	page.remount();
+	await page.flush();
+	await page.flush();
+	assert.equal(page.storage.has("dsh-about-reload-watch"), true, "重开关于页不得解除仍在等待刷新旧页面的看门狗");
+	assert.doesNotMatch(JSON.stringify(page.render()), /安装成功，需要手动重启/);
+	page.advance(1000);
+	await page.runIntervals(1000, 2);
+	await page.flush();
+	assert.equal(page.reloads, 1, "旧页面最终应被看门狗刷新到新宿主");
+	assert(page.requests.some((entry) => entry.url.includes("/ready") && entry.url.includes("attempt=")), "attempt 必须随 /ready 请求发送");
+	page.cleanup();
+});
+
+test("idle /update-status polling after a DSH restart result does not disarm the watchdog", async () => {
+	let readyReply = { ok: true, ready: false, reason: "old-process", version: "2.0.0", nonce: "old-nonce", uptimeMs: 5000 };
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 },
+		ready: () => readyReply,
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		updateResponse: { accepted: true, id: "job-idle", hostNonce: "old-nonce", version: "2.0.0" }
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	await page.flush();
+	page.set({
+		ok: true, id: "job-idle", kind: "dsh", target: "2.0.0", inProgress: false, stage: "installed",
+		hostNonce: "old-nonce", nonce: "old-nonce",
+		result: { ok: true, restarting: true, hostNonce: "old-nonce", out: "" }
+	});
+	await page.tick();
+	await page.flush();
+	assert.match(JSON.stringify(page.render()), /正在以新版本重新启动/);
+	page.advance(16000);
+	await page.tick();
+	await page.flush();
+	assert.equal(page.storage.has("dsh-about-reload-watch"), true, "空闲轮询不得解除重启看门狗");
+	readyReply = { ok: true, ready: true, reason: "ok", version: "2.0.0", nonce: "new-nonce", uptimeMs: 1000 };
+	page.advance(1000);
+	await page.runIntervals(1000, 2);
+	await page.flush();
+	assert.equal(page.reloads, 1);
+	page.cleanup();
+});
+
+test("plugin self-update survives idle /update-status polling and auto-refreshes", async () => {
+	let readyReply = { ok: true, ready: false, reason: "old-process", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000, pluginVersion: "2.0.1" };
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		mountPlugin: true,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 },
+		pluginInfo: { ok: true, version: "2.0.1", latest: "2.0.2", newest: "2.0.2", updateAvailable: true, installMode: "npm", profile: "web", source: "npm", nonce: "old-nonce" },
+		pluginUpdateResult: { ok: true, version: "2.0.2", restarting: true, hostNonce: "old-nonce" },
+		ready: () => readyReply
+	});
+	await page.flush();
+	await page.flush();
+	const versionLink = findNode(page.render(), node => node.type === "button" && node.props?.className?.includes("dsh-about-ver-link"));
+	assert(versionLink, "插件版本行可点击");
+	await versionLink.props.onClick();
+	await page.flush();
+	const updateButton = findNode(page.render(), node => node.type === "button" && node.children?.includes("更新到 v2.0.2"));
+	assert(updateButton, "插件更新弹窗已打开");
+	await updateButton.props.onClick();
+	await page.flush();
+	await page.flush();
+	assert(page.storage.get("dsh-about-reload-watch"), "插件更新开始后应布防");
+	assert.match(page.requests.find((entry) => entry.url.endsWith("/plugin-update")).init.body, /"attempt"/, "插件自更新请求必须带 attempt");
+	page.advance(16000);
+	await page.tick();
+	await page.flush();
+	assert.equal(page.storage.has("dsh-about-reload-watch"), true, "插件自更新的看门狗不能被空闲轮询解除");
+	readyReply = { ok: true, ready: true, reason: "ok", version: "1.0.0", nonce: "new-nonce", uptimeMs: 1000, pluginVersion: "2.0.2" };
+	page.advance(1000);
+	await page.runIntervals(1000, 2);
+	await page.flush();
+	assert.equal(page.reloads, 1, "插件自更新就绪后应自动刷新");
+	page.cleanup();
+});
+
+test("a long install (>10min) with settings closed still survives and refreshes", async () => {
+	let readyReply = { ok: true, ready: false, reason: "old-process", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 };
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 },
+		ready: () => readyReply,
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		updateResponse: { accepted: true, id: "job-long", hostNonce: "old-nonce", version: "2.0.0" }
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	await page.flush();
+	page.set({ ok: true, id: "job-long", kind: "dsh", target: "2.0.0", inProgress: true, stage: "installing", hostNonce: "old-nonce" });
+	// 用户关闭设置面板，update-status 轮询停止，只剩模块级看门狗。
+	page.cleanup();
+	page.advance(10 * 60 * 1000 + 1000);
+	await page.runIntervals(1000, 1);
+	await page.flush();
+	assert.equal(page.storage.has("dsh-about-reload-watch"), true, "安装阶段不能用 10 分钟重启预算提前超时");
+	readyReply = { ok: true, ready: true, reason: "ok", version: "2.0.0", nonce: "new-nonce", uptimeMs: 1000 };
+	page.advance(1000);
+	await page.runIntervals(1000, 2);
+	await page.flush();
+	assert.equal(page.reloads, 1, "安装耗时超过 10 分钟但最终重启成功时仍应刷新");
+	page.cleanup();
+});
+
+test("a live new process with the wrong version is reported instead of waiting 10 minutes", async () => {
+	const readyReply = { ok: true, ready: false, reason: "version-mismatch", version: "1.0.0", nonce: "new-nonce", uptimeMs: 5000 };
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 },
+		ready: readyReply,
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		updateResponse: { accepted: true, id: "job-mismatch", hostNonce: "old-nonce", version: "2.0.0" }
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	await page.flush();
+	page.set({
+		ok: true, id: "job-mismatch", kind: "dsh", target: "2.0.0", inProgress: false, stage: "installed",
+		hostNonce: "old-nonce", nonce: "old-nonce",
+		result: { ok: true, restarting: true, hostNonce: "old-nonce", out: "" }
+	});
+	await page.tick();
+	await page.flush();
+	for (let index = 0; index < 6; index += 1) {
+		page.advance(1000);
+		await page.runIntervals(1000, 1);
+		await page.flush();
+	}
+	const tree = JSON.stringify(page.render());
+	assert.match(tree, /需要手动重启|自动重启未完成/, "版本明确不对时应转为失败提示");
+	assert.match(tree, /不是目标版本|1\.0\.0|2\.0\.0/, "提示应带上实际/目标版本");
+	assert.equal(page.reloads, 0);
+	page.cleanup();
+});
+
+test("a stale restart-failed ledger for an older target is ignored by the client", async () => {
+	let readyCalls = 0;
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 },
+		ready: () => {
+			readyCalls += 1;
+			if (readyCalls === 1) {
+				return {
+					ok: true, ready: false, reason: "restart-failed", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000,
+					restart: { kind: "dsh", target: "1.9.9", attempt: "old-attempt", fromNonce: "old-nonce", phase: "failed", error: "old" },
+					lastRestartError: "old"
+				};
+			}
+			return { ok: true, ready: true, reason: "ok", version: "2.0.0", nonce: "new-nonce", uptimeMs: 1000 };
+		},
+		check: { ok: true, updateAvailable: true, current: "1.0.0", newest: "2.0.0", newestKind: "latest", source: "latest" },
+		versions: { ok: true, versions: [{ version: "2.0.0", kind: "latest", onNpm: true, tags: ["latest"] }] },
+		updateResponse: { accepted: true, id: "job-stale", hostNonce: "old-nonce", version: "2.0.0" }
+	});
+	await page.flush();
+	await page.flush();
+	await openPickerAndInstall(page);
+	await page.flush();
+	page.advance(2000);
+	await page.runIntervals(1000, 1);
+	await page.flush();
+	assert.equal(page.reloads, 0, "旧目标账本不应终止本次尝试");
+	assert.equal(page.storage.has("dsh-about-reload-watch"), true);
+	page.advance(1000);
+	await page.runIntervals(1000, 1);
+	await page.flush();
+	assert.equal(page.reloads, 1, "真正的本次就绪响应随后应触发刷新");
+	page.cleanup();
+});
+
+test("an About tab that only observes another tab's update never arms or auto-refreshes", async () => {
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 },
+		ready: { ok: true, ready: true, reason: "ok", version: "2.0.0", nonce: "new-nonce", uptimeMs: 1000 }
+	});
+	await page.flush();
+	await page.flush();
+	page.set({ ok: true, id: "external-job", kind: "dsh", target: "2.0.0", inProgress: true, stage: "installing", hostNonce: "old-nonce" });
+	page.advance(15000);
+	await page.tick();
+	await page.flush();
+	assert.equal(page.storage.has("dsh-about-reload-watch"), false, "非发起标签页不得布防/自动刷新");
+	assert.equal(page.storage.has("dsh-about-update-job"), false, "非发起标签页不得写任务标记");
+	page.set({
+		ok: true, id: "external-job", kind: "dsh", target: "2.0.0", inProgress: false, stage: "installed",
+		nonce: "new-nonce", uptimeMs: 5000,
+		result: { ok: true, restarting: false, hostNonce: "old-nonce", restartCompletedNonce: "new-nonce", out: "" }
+	});
+	page.advance(1500);
+	await page.tick();
+	await page.flush();
+	assert.equal(page.reloads, 0);
+	assert.match(JSON.stringify(page.render()), /重启完成/);
+	assert.match(JSON.stringify(page.render()), /立即刷新/);
+	assert.doesNotMatch(JSON.stringify(page.render()), /安装成功，需要手动重启/);
 	page.cleanup();
 });

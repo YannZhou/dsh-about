@@ -54,7 +54,7 @@ flowchart TD
 flowchart LR
   P["npm 包 dsh-about"] --> Q["dsh plugin --profile web add dsh-about"]
   Q --> R["pnpm 写入<br/>$DSH_HOME/profiles/web/node_modules/dsh-about"]
-  R --> S["profile/package.json<br/>dependencies: dsh-about ^2.0.7<br/>dsh.profile.bundles += dsh-about"]
+  R --> S["profile/package.json<br/>dependencies: dsh-about ^2.0.8<br/>dsh.profile.bundles += dsh-about"]
   S --> T["dsh 启动时按 bundles 顺序<br/>叠加每个包的 cordis.patch.yml"]
   T --> U["cordis.patch.yml 的 insert 层<br/>挂载插件行 id/name = dsh-about"]
   U --> V["客户端启动图：<br/>包内 dsh.client 清单 + exports['./client']<br/>→ 前端拿到 lib/client.js"]
@@ -107,9 +107,9 @@ flowchart TD
 | `GET /dsh-about/describe` | 挂载一次 | 平台、**磁盘上的** dsh 版本、web 版本、node、`desktop.managed`、`restartArmed`、nonce |
 | `GET /dsh-about/source` | describe 判定为 npm 宿主后一次 | 更新源列表（官方 / 国内镜像 / 本地配置）+ 当前选中 + 解析后的 host；桌面端跳过 |
 | `GET /dsh-about/auth` | 挂载一次 | GitHub 认证状态（只回掩码） |
-| `GET /dsh-about/compatibility` | describe 判定为 npm 宿主后一次 | 已装插件的 peer 依赖兼容性提示；桌面端跳过 |
+| `GET /dsh-about/compatibility` | describe 判定为 npm 宿主后挂载/聚焦/30s | 当前活动 profile 已安装插件的兼容性提示：优先官方 `pluginManager.listBundles()` 结论，失败时回退官方 `app-boot` 判定函数或本地规则；桌面端跳过 |
 | `GET /dsh-about/releases` | 挂载一次 | 版本更新记录（当日门控 + 磁盘缓存 + npm 同步标记） |
-| `GET /dsh-about/update-status` | npm 宿主：每 1.5s 轮询一次；空闲时 15s 节流；`focus`/`visibilitychange` 立即拉 | 进行中的更新任务、上次失败、结果；桌面端不轮询 |
+| `GET /dsh-about/update-status` | npm 宿主：每 1.5s 轮询一次；空闲时 15s 节流；`focus`/`visibilitychange` 立即拉 | 进行中的更新任务、attempt、任务 `startedAt`、上次失败、结果；桌面端不轮询 |
 | `GET /dsh-about/plugin` | 挂载一次 + 每 10 分钟 | 插件自身版本 / 安装形态 / npm 目标版本（决定红点） |
 | `GET /dsh-about/failure-history` | npm 宿主 describe 落地后一次（**仅 npm 宿主**） | 报错历史列表 |
 
@@ -194,11 +194,49 @@ flowchart LR
   H["当前宿主进程"] -->|"轮询发现 result.restarting && hostNonce 匹配"| X["exitAfterRestartReady(2500)<br/>2.5s 后退出"]
   X --> Watchdog["dsh-watchdog once<br/>等宿主退出 → 3s →<br/>优先 systemctl --user start dsh-web<br/>否则回退 dsh web --no-open"]
   Watchdog --> New["新版本宿主监听同一端口"]
-  C["客户端"] -->|"每 1.5s 轮询 /update-status"| C1["显示阶段：隔离预检 → 安装 → 校验 → 重启"]
-  C1 -->|"结果 ok 且 restarting"| C2["轮询 /describe：版本一致 **且** nonce 变化"]
-  C2 -->|"满足"| C3["弹「重启完成」→ 1.5s 后 location.reload()"]
-  C2 -->|"宿主回报 restartArmed=false"| C4["立刻转「需要手动重启」+ 原因"]
+  C["客户端弹窗"] -->|"每 1.5s 轮询 /update-status"| C1["只显示阶段：隔离预检 → 安装 → 校验 → 重启"]
+  C1 -->|"结果 ok 且 restarting"| C2["交给**模块级重启看门狗**<br/>（与组件生命周期无关）"]
+  C2 -->|"每 1s GET /ready<br/>kind / target / from / attempt"| C3{"就绪判定：<br/>attempt/账本匹配 + 版本匹配 + 账本已由当前进程结账"}
+  C3 -- "是" --> C4["location.reload() 刷新**当前标签页**<br/>只刷一次，记下 reloadedForNonce"]
+  C3 -- "否" --> C2
+  C2 -->|"reason=restart-failed"| C5["转「需要手动重启」+ 原因"]
+  C2 -->|"version-mismatch / not-finalized"| C7["连续确认后转手动处理提示"]
+  C2 -->|"重启阶段 10 分钟仍未就绪"| C6["转「自动重启未完成」"]
 ```
+
+**为什么刷新必须外置**：刷新动作原先挂在 `AboutSection` 的组件状态里，用户关掉设置面板 /
+切到别的分区，组件卸载 → 定时器清除 → 再也没有人刷新页面；唯一模块级的白屏守卫又只在页面
+**崩成空白**时才动作，页面健康时反而直接收摊。现在刷新由模块作用域的看门狗负责：
+
+- 布防记录写 `sessionStorage`（按标签页隔离）并携带本次更新 `attempt` → **只有发起更新的
+  那个标签页**会自动刷新；其它打开「关于」的标签页只显示进度，重启完成后给「立即刷新」入口，
+  不布防、不自动 reload。`location.reload()` 只作用于本文档，插件不使用 BroadcastChannel /
+  storage 事件 / Service Worker，因此不会波及其它页面。
+- 后台标签页的定时器会被浏览器节流，故额外监听 `visibilitychange` / `focus` 立刻补探。
+- 判断「本页是否已经是新版 bundle」用**单调时长比较**：页面年龄（`performance.now()`）vs
+  宿主进程 `uptimeMs`（`process.uptime()`）。
+  页面比进程还老 ⇒ 由旧进程发出 ⇒ 刷新；否则只收摊不刷新 —— 这是「手动刷新后又多刷一次」的根治点。
+- **超时按阶段计算**：安装/预检阶段总预算 60 分钟；一旦观察到目标版本落盘、收到
+  `restarting` 或 `/ready` 返回目标版本，进入重启阶段，预算改为 10 分钟。安装期间
+  `/update-status` 的空闲轮询、120 秒断连与重开「关于」页都不会撤掉看门狗。
+
+**宿主侧「重启账本」**（`update-state.json` 的 `restart` 字段）是「重启完成」的唯一真相：
+
+| 阶段 | 写入方 | 含义 |
+|---|---|---|
+| `armed` | 布防方（update-worker / 插件自更新） | 已布防看护，等新进程起来；带 `attempt/target/fromNonce` |
+| `done` | **新宿主启动时结账** | 记账 `bootNonce` 与磁盘版本，同时把 `result.restarting` 归一为 `false` |
+| `failed` | 布防方 | 看护没能布防，仅对同一 `attempt` 的本次请求立即转手动重启提示 |
+
+结账是幂等的，且要求账本 `fromNonce` 不等于本进程 nonce；进程身份（nonce/启动时间）存放在
+`globalThis`，HMR 在同一 PID 内重新求值宿主模块不会换身份、也不会误结账。`/ready` 只认与本次
+`attempt`、`kind`、`target` 匹配的账本，并且 `done` 还要求 `bootNonce === 当前进程`；旧尝试的
+失败/完成账本不会终止或污染新一次重试。没有匹配账本时，旧版本兼容回退还要求状态文件里的
+`result.hostNonce` 与客户端 `from` 一致，不能凭任意旧 nonce 判 ready。
+
+客户端看到的完成态由 `restartCompletedNonce === 当前 nonce` / 账本 `phase=done && bootNonce === 当前 nonce`
+识别，不会再被 `result.restarting=false` 误判成“宿主没布防重启”。`POST /update` 与
+`POST /plugin-update` 都接受客户端生成的 `attempt` 并写入账本。
 
 要点：
 
@@ -344,6 +382,7 @@ flowchart TD
 | 方法 | 路径 | 作用 | 写盘 |
 |---|---|---|---|
 | GET | `/dsh-about/describe` | 版本 / 平台 / `desktop.managed` / nonce / 重启布防状态 | 否 |
+| GET | `/dsh-about/ready` | **重启看门狗专用**：`kind/target/from/attempt` 校验后判断新版本是否装好 + 服务是否已启动（不打 npm，可 1s 轮询） | 否（懒结账时写 `update-state.json`） |
 | GET | `/dsh-about/source` | 三个更新源 + 当前选中 | 否 |
 | POST | `/dsh-about/source` | 切换更新源 | `source.json` |
 | GET/POST | `/dsh-about/auth` | 读认证状态 / 保存或清除 token | `auth.json` |
@@ -353,12 +392,12 @@ flowchart TD
 | GET | `/dsh-about/releases` | 版本更新记录（`?force=1` 实时刷新） | `releases-cache.json` |
 | POST | `/dsh-about/check` | 检查 DSH 是否有更新 | 否 |
 | GET | `/dsh-about/versions` | 可安装版本列表（含 Node 兼容性，桌面端为空） | 否 |
-| POST | `/dsh-about/update` | 发起 DSH 本体更新 | `update-state.json`、`jobs/` |
-| GET | `/dsh-about/update-status` | 任务状态 + 上次失败 | 否 |
+| POST | `/dsh-about/update` | 发起 DSH 本体更新（body 可带 `attempt`） | `update-state.json`、`jobs/` |
+| GET | `/dsh-about/update-status` | 任务状态（保留任务 `startedAt`）+ 进程身份 + 上次失败 | 否 |
 | GET | `/dsh-about/failure-history` | 报错历史 | 否 |
-| GET | `/dsh-about/compatibility` | peer 依赖兼容性提示 | 否 |
+| GET | `/dsh-about/compatibility` | 已安装插件兼容性提示（活动 profile，官方 `pluginManager` / `app-boot` 判定，末级本地兜底） | 否 |
 | GET | `/dsh-about/plugin` | 插件自身版本 / 安装形态 / 目标版本 | 否 |
-| POST | `/dsh-about/plugin-update` | 插件自更新 | profile 依赖 + `update-state.json` |
+| POST | `/dsh-about/plugin-update` | 插件自更新（body 可带 `attempt`） | profile 依赖 + `update-state.json` |
 
 ---
 

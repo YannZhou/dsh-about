@@ -7,6 +7,10 @@ import path from "node:path";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-about-test-"));
 process.env.DSH_HOME = tmpRoot;
+// 宿主环境可能带着真实的 profile 选择；测试必须只看临时 DSH_HOME，
+// 否则 /compatibility 会读到用户机器上的活动 profile。
+delete process.env.DSH_PROFILE;
+delete process.env.DSH_PROFILE_DIR;
 // 干净环境：不带外部 token，避免 effectiveGithubToken() 被环境变量污染
 delete process.env.GITHUB_TOKEN;
 // 关闭本插件对用户 ~/.npmrc 的写入（启动 3s 后的定时任务），测试不碰用户配置

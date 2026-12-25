@@ -73,7 +73,7 @@
 
 | 模块 | 职责 |
 |---|---|
-| `install-context.mjs` | 实际 dsh 包根、当前 Node/npm、prefix、CLI 链接、peer provider；拒绝 `*.asar` 只读运行时 |
+| `install-context.mjs` | 实际 dsh 包根、当前 Node/npm、prefix、CLI 链接、官方兼容性判定加载（`pluginManager` / `app-boot`）与本地兜底扫描；拒绝 `*.asar` 只读运行时 |
 | `update-jobs.mjs` / `update-worker.mjs` | 分离任务、复制运行代码、启动确认和持久结果 |
 | `update-transaction.mjs` | 试装和正式安装共用 npm 与版本核验流程，以及快照、重试和回滚；npm 12 / 11.19+ 才传 `--allow-scripts`；Windows 正式安装遇到普通失败直接回滚，Linux/macOS 保留原有的一次 `--force` 重试；安装脚本被拦时仍可补偿重试 |
 | `update-preflight.mjs` / `update-diagnostics.mjs` | 隔离数据目录与 Web 就绪检查，逐阶段失败诊断与脱敏 |
@@ -88,6 +88,10 @@ Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超�
 
 启动器成功且看护确认初始化后，宿主才会退出。更新成功后，dsh web 的自动重启委托给包内的一次性看护 `dsh-watchdog once`：等宿主退出 → 等 3 秒 → 优先 `systemctl --user start dsh-web`，systemd 不可用才退回落 `dsh web --no-open` → 端口就绪后看护自动退出、零常驻。决策日志在 `$DSH_HOME/dsh-watchdog.log`。
 
+- **重启账本与 attempt**：布防方在 `update-state.json.restart` 写入 `kind / target / attempt / fromNonce / phase`；新宿主启动时 `apply()` 把同一 `attempt` 的 `armed` 账本结账为 `done` 并记录 `bootNonce` 与磁盘版本，同时把 `result.restarting` 归一为 `false`。`/ready` 只承认与本次 `attempt`、`kind`、`target` 完全匹配的账本，旧尝试的失败/完成账本不会终止或污染新一次重试；没有匹配账本时，旧版本兼容回退还要求状态文件里的 `result.hostNonce` 与客户端 `from` 一致，不能凭任意旧 nonce 判就绪。
+- **进程级身份**：`PROCESS_NONCE` / 启动时间保存在 `globalThis`（`Symbol.for("dsh-about.process-identity")`）上，DSH 的 HMR 在同一 PID 内重新求值宿主模块时不会换身份、不会误结账；`uptimeMs` 来自 `process.uptime()` 单调时长，客户端页面年龄用 `performance.now()` 比较。
+- **客户端看门狗**：模块级看门狗按 `attempt` 绑定本次更新，只在发起更新的标签页布防；其它打开「关于」的标签页只显示进度，完成后提示手动刷新。看门狗按阶段计时：进入重启阶段（目标版本落盘/`/ready` 观测或收到 `restarting`）后 10 分钟，安装阶段总预算 60 分钟。`/update-status` 的空闲轮询、120 秒断连、重开「关于」页均不会撤掉仍在等待重启的看门狗；`version-mismatch` / `not-finalized` 连续确认后会转为手动处理提示。`/update-status` 返回的 `startedAt` 仍是任务开始时间（进程身份先展开，不能覆盖任务字段）。
+
 - `bin/dsh-watchdog.mjs`（Node 主体）：三平台首选，node 是 dsh 运行时必有依赖；一次性看护使用系统已有的进程锁原语（Windows 命名 Mutex、macOS `lockf`、Linux `flock`），不引入 npm 依赖。原语在这台机器上不存在时（如未装 util-linux 的精简 POSIX 环境）回退到旧的 PID 标记文件逻辑，看护仍能拉起服务，不会静默退出。
 - `bin/dsh-watchdog`（bash）：Linux 专用，覆盖「常驻 + systemd 用户服务」高级场景。
 - **Linux + systemd 的特殊性**：看护进程放进独立 transient 单元（独立 cgroup）。实测宿主退出时 systemd 会清空 dsh-web 服务 cgroup 内的全部子进程，普通 detached 派生必死；transient 单元不受影响。更新后"白屏无人拉起"的根因即此。
@@ -97,6 +101,9 @@ Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超�
 
 - Windows / macOS / Linux 三平台完整支持。`v1.8.2` 引入过的「即将停止支持 Windows/macOS」一次性提示已在 `v2.0.4` 移除（平台已适配，不再提示）。
 - dsh CLI：0.1.2 起的 0.x 支持（`engines.dsh` 声明 `>=0.1.2-0 <1.0.0`；`dsh plugin add/remove` + `cordis.patch.yml` insert 层）。
+- 已安装插件兼容性提示直接复用官方接口：运行期优先调用官方 `pluginManager.listBundles()` 的 `error.incompatible`（与官方插件栏同源）；服务不可用时加载 DSH 安装树里的 `@deepseek-ai/dsh-app-boot` 公开导出 `evaluatePluginCompatibility` / `readProfileVersionExemptions`；只有两者都不可用才退回本地实现。官方以后调整 `engines.dsh` / peer 规则、豁免格式或判定字段时会自动跟随。
+- 本地兜底仍按官方语义实现：`engines.dsh` 优先于 peer，对照运行期 DSH 版本（预发布参与匹配，peer 的 `workspace:^` / `:~` / `:*` 代表运行期版本）；只扫描**当前活动 profile** 的已安装 bundle 插件（无法确定 profile 时 API 才显式回退遍历全部 profile），按安装树优先解析并覆盖共享 `profiles/node_modules`，支持 profile `compatibility.json` 的精确 `name@version` 豁免。更新预检加载**目标安装树**的官方判定函数，对照目标 DSH 版本。`profileContext.installAnchor` 与 `runtimeVersion` 优先于重新探测安装树；未提供 `profileContext`/环境变量时按官方 `dsh [--profile] <name>` 语法把首个位置参数当作 profile 名，而不是只认 web/desktop/headless/acp 白名单。
+- 官方 `listBundles()` 把畸形清单（如 `engines.dsh` 非字符串）包成 `operation-error`；这类带 `Plugin manifest …` / `Invalid dsh runtime version …` 诊断的活跃 bundle 也会转成提示，与 app-boot 兜底及更新预检口径一致。官方 app-boot 加载失败不会永久缓存 `null`，下一次请求会重试。
 - 客户端图机制分界：dsh **0.1.2 起**按「包自身 name」给插件建客户端启动图，之前的版本接受裸名。本插件从 2.0.0 起把包名统一为裸名 `dsh-about`。
 
 ## 官方桌面端（只读运行时）

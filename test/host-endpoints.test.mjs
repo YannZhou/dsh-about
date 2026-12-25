@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DSH_HOME, DATA_DIR, cleanup } from "./helpers/env.mjs";
 import { importHost, startHost, request, installFetchStub } from "./helpers/host.mjs";
+import { writeJsonAtomic } from "../lib/update-state.mjs";
 
 // A small installed dsh manifest lets the host endpoints report a version and
 // compare npm data without touching the real machine installation.
@@ -75,6 +76,170 @@ test("GET /compatibility reports the peer warning shape", async () => {
 	assert.equal(response.json.ok, true);
 	assert(Array.isArray(response.json.warnings));
 	assert.equal(response.json.engineVersion, "3.0.0");
+});
+
+test("GET /compatibility gives engines.dsh precedence over peerDependencies", async () => {
+	const profile = path.join(DSH_HOME, "profiles", "web");
+	const plugin = path.join(profile, "node_modules", "dsh-joi-channel-theme");
+	const manifestFile = path.join(plugin, "package.json");
+	try {
+		fs.mkdirSync(plugin, { recursive: true });
+		const manifest = {
+			name: "dsh-joi-channel-theme", version: "0.2.4",
+			engines: { dsh: "^0.3.0-rc.1 || ^3.0.0" },
+			peerDependencies: { "@deepseek-ai/dsh-settings": "^0.3.0-rc.1" },
+			dsh: { bundle: { patch: "./cordis.patch.yml" } }
+		};
+		fs.writeFileSync(manifestFile, JSON.stringify(manifest));
+		fs.writeFileSync(path.join(profile, "package.json"), JSON.stringify({ dependencies: { "dsh-joi-channel-theme": "0.2.4" } }));
+		const compatible = await request(host.port, "/dsh-about/compatibility");
+		assert.deepEqual(compatible.json.warnings, [], "engines.dsh alone decides and ignores the stale peer range");
+		delete manifest.engines;
+		fs.writeFileSync(manifestFile, JSON.stringify(manifest));
+		const incompatible = await request(host.port, "/dsh-about/compatibility");
+		assert.equal(incompatible.json.warnings.length, 1);
+		assert.equal(incompatible.json.warnings[0].plugin, "dsh-joi-channel-theme");
+		assert.deepEqual(incompatible.json.warnings[0].mismatches, ["@deepseek-ai/dsh-settings: needs ^0.3.0-rc.1, has 3.0.0"]);
+	} finally {
+		fs.rmSync(path.join(DSH_HOME, "profiles"), { recursive: true, force: true });
+	}
+});
+
+test("currentProfileInfo uses profileContext or the default web profile without cross-profile scanning", () => {
+	assert.deepEqual(
+		mod.currentProfileInfo({ get: (name) => (name === "profileContext" ? { name: "custom", dir: "/fixture/custom" } : undefined) }),
+		{ name: "custom", dir: "/fixture/custom" }
+	);
+	assert.deepEqual(
+		mod.currentProfileInfo({ get: (name) => (name === "profileContext" ? {
+			name: "custom", dir: "/fixture/custom",
+			installAnchor: "/opt/dsh/package.json", runtimeVersion: "4.0.0"
+		} : undefined) }),
+		{ name: "custom", dir: "/fixture/custom", installAnchor: "/opt/dsh/package.json", runtimeVersion: "4.0.0" }
+	);
+	const fallback = mod.currentProfileInfo({ get: () => undefined });
+	assert.equal(fallback.name, "web");
+	assert.equal(fallback.dir, path.join(DSH_HOME, "profiles", "web"));
+});
+
+test("currentProfileInfo infers custom profile names from the official dsh [--profile] <name> syntax", () => {
+	const original = process.argv;
+	try {
+		const cases = [
+			[["tui"], "tui"],
+			[["coding", "--patch", "./extra.yml"], "coding"],
+			[["rescue", "--from-default-profile", "web"], "rescue"],
+			[["--profile", "coding", "web"], "coding"],
+			[["--profile=coding", "web"], "coding"],
+			[["--port", "3080", "web"], "web"],
+			[["plugin", "--profile", "tui", "add", "pkg"], "tui"]
+		];
+		for (const [args, expected] of cases) {
+			process.argv = ["node", "/path/dsh", ...args];
+			const info = mod.currentProfileInfo({ get: () => undefined });
+			assert.equal(info.name, expected, JSON.stringify(args));
+			assert.equal(info.dir, path.join(DSH_HOME, "profiles", expected));
+		}
+		process.argv = ["node", "/path/dsh"];
+		assert.equal(mod.currentProfileInfo({ get: () => undefined }).name, "web");
+	} finally {
+		process.argv = original;
+	}
+});
+
+test("pluginPeerWarnings fallback uses profileContext installAnchor and launcher runtimeVersion", async () => {
+	const root = path.join(DSH_HOME, "fake-install");
+	const profileDir = path.join(DSH_HOME, "profiles", "custom-anchor");
+	const pluginDir = path.join(profileDir, "node_modules", "anchor-plugin");
+	try {
+		fs.mkdirSync(root, { recursive: true });
+		fs.mkdirSync(pluginDir, { recursive: true });
+		fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh", version: "9.9.9" }));
+		fs.writeFileSync(path.join(pluginDir, "package.json"), JSON.stringify({
+			name: "anchor-plugin", version: "1.0.0", engines: { dsh: "^3.0.0" },
+			dsh: { bundle: { patch: "./cordis.patch.yml" } }
+		}));
+		fs.writeFileSync(path.join(profileDir, "package.json"), JSON.stringify({ dependencies: { "anchor-plugin": "1.0.0" } }));
+		const warnings = await mod.pluginPeerWarnings({ get: () => undefined }, {
+			name: "custom-anchor", dir: profileDir,
+			installAnchor: path.join(root, "package.json"), runtimeVersion: "4.0.0"
+		});
+		assert.deepEqual(warnings, [{
+			profile: "custom-anchor", plugin: "anchor-plugin", version: "1.0.0",
+			mismatches: ["engines.dsh: needs ^3.0.0, has 4.0.0"]
+		}], "应使用启动器提供的 4.0.0 与 installAnchor，而不是磁盘上另一套 9.9.9");
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+		fs.rmSync(profileDir, { recursive: true, force: true });
+	}
+});
+
+test("GET /compatibility and /update-status use the official pluginManager listBundles verdict", async () => {
+	const stateFile = path.join(DATA_DIR, "update-state.json");
+	const officialHost = await startHost(mod, {
+		pluginManager: {
+			async listBundles() {
+				return [
+					{
+						name: "dsh-joi-channel-theme", version: "0.2.4", installed: true, enabled: true, availability: "profile",
+						error: {
+							code: "incompatible-version",
+							incompatible: [{
+								name: "dsh-joi-channel-theme", version: "0.2.4", runtimeVersion: "3.0.0",
+								requirements: { "@deepseek-ai/dsh-settings": "^0.3.0-rc.1" }
+							}]
+						}
+					},
+					{
+						name: "other-error", version: "1.0.0", installed: true, enabled: true, availability: "profile",
+						error: { code: "operation-error", diagnostic: "not a compatibility problem" }
+					},
+					{
+						name: "malformed-manifest", version: "1.0.0", installed: true, enabled: true, availability: "profile",
+						error: { code: "operation-error", diagnostic: "Plugin manifest engines.dsh must be a string" }
+					},
+					{
+						name: "shipped-enabled", version: "1.0.0", installed: false, enabled: true, availability: "installation",
+						error: {
+							code: "incompatible-version",
+							incompatible: [{
+								name: "shipped-enabled", version: "1.0.0", runtimeVersion: "3.0.0",
+								requirements: { "engines.dsh": "^2.0.0" }
+							}]
+						}
+					},
+					{
+						name: "catalog-only", version: "1.0.0", installed: false, enabled: false, availability: "missing"
+					}
+				];
+			}
+		}
+	});
+	try {
+		const expected = [{
+			profile: "web", plugin: "dsh-joi-channel-theme", version: "0.2.4",
+			mismatches: ["@deepseek-ai/dsh-settings: needs ^0.3.0-rc.1, has 3.0.0"]
+		}, {
+			profile: "web", plugin: "malformed-manifest", version: "1.0.0",
+			mismatches: ["manifest: Plugin manifest engines.dsh must be a string"]
+		}, {
+			profile: "web", plugin: "shipped-enabled", version: "1.0.0",
+			mismatches: ["engines.dsh: needs ^2.0.0, has 3.0.0"]
+		}];
+		const compatibility = await request(officialHost.port, "/dsh-about/compatibility");
+		assert.equal(compatibility.status, 200);
+		assert.deepEqual(compatibility.json.warnings, expected);
+		writeJsonAtomic(stateFile, {
+			id: "fixture-official", kind: "dsh", inProgress: false, stage: "installed", target: "3.0.1",
+			finishedAt: Date.now(), result: { ok: true }
+		});
+		const status = await request(officialHost.port, "/dsh-about/update-status");
+		assert.equal(status.status, 200);
+		assert.deepEqual(status.json.result.compatibilityWarnings, expected);
+	} finally {
+		fs.rmSync(stateFile, { force: true });
+		await officialHost.close();
+	}
 });
 
 test("GET /releases caches GitHub data per day, filters drafts and marks npm status", async () => {

@@ -23,7 +23,9 @@ export async function startHost(mod, options = {}) {
 		},
 		// 插件通过 ctx.get("profileContext") 读取宿主 profile 身份（桌面端判定信号）。
 		get(name) {
-			return name === "profileContext" ? options.profileContext : undefined;
+			if (name === "profileContext") return options.profileContext;
+			if (name === "pluginManager") return options.pluginManager;
+			return undefined;
 		},
 		webServer: {
 			register(route) {

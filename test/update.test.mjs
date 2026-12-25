@@ -21,6 +21,10 @@ async function until(predicate, timeout = 10000) {
 }
 function fixture(t, mode) { const f = makeFixture(mode); t.after(() => f.cleanup()); return f; }
 function installed(f) { return JSON.parse(fs.readFileSync(path.join(f.installRoot, "package.json"), "utf8")).version; }
+function writeFixtureJson(file, value) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); }
+function writeFixturePlugin(modules, pkg) {
+ writeFixtureJson(path.join(modules, pkg.name, "package.json"), { ...pkg, dsh: { bundle: { patch: "./cordis.patch.yml" } } });
+}
 
 test("registryMissingPackage treats npm E404 and ETARGET registry gaps as mirror failures", () => {
  const hit = registryMissingPackage("npm error code E404\nnpm error 404 Not Found - GET https://cdn.example/packages/%40deepseek-ai/dsh-client-ui-responsive/0.2.3-alpha.3/dsh-client-ui-responsive-0.2.3-alpha.3.tgz");
@@ -78,6 +82,48 @@ test("preflight blocks an incompatible Node before invoking npm or creating a sn
  assert(!fs.existsSync(f.calls));
  assert(!fs.existsSync(f.config.backupDir));
  assert.equal(installed(f), "1.2.3");
+});
+
+test("preflight compatibility warnings compare against the target DSH version and active profile", async t => {
+ const f = fixture(t);
+ const home = path.dirname(f.config.directory);
+ const profileDir = path.join(home, "profiles", "web");
+ // 仅目标版本 1.2.4 满足 engines.dsh；旧 peer 范围应被 engines.dsh 覆盖而忽略。
+ writeFixturePlugin(path.join(profileDir, "node_modules"), {
+  name: "target-only-plugin", version: "1.0.0",
+  engines: { dsh: ">=1.2.4 <2.0.0" },
+  peerDependencies: { "@deepseek-ai/dsh-settings": "^1.0.0" }
+ });
+ writeFixtureJson(path.join(profileDir, "package.json"), { dependencies: { "target-only-plugin": "*" } });
+ // 其它 profile 的不兼容插件不应干扰当前活动 profile。
+ const otherDir = path.join(home, "profiles", "coding");
+ writeFixturePlugin(path.join(otherDir, "node_modules"), {
+  name: "other-profile-plugin", version: "1.0.0", engines: { dsh: "^0.9.0" }
+ });
+ writeFixtureJson(path.join(otherDir, "package.json"), { dependencies: { "other-profile-plugin": "*" } });
+ const changes = [];
+ const result = await runUpdateTransaction({ ...f.config, preflight: true, dshHome: home, profileDir }, change => changes.push(change));
+ assert.equal(result.ok, true, result.out);
+ const snapshot = changes.find(change => change.stage === "snapshotting");
+ assert.deepEqual(snapshot.preflightWarnings, []);
+});
+
+test("preflight uses the target installation's official compatibility evaluator when available", async t => {
+ const f = fixture(t, "official-compat");
+ const home = path.dirname(f.config.directory);
+ const profileDir = path.join(home, "profiles", "web");
+ writeFixturePlugin(path.join(profileDir, "node_modules"), {
+  name: "official-target-plugin", version: "1.0.0", engines: { dsh: ">=1.2.4 <2.0.0" }
+ });
+ writeFixtureJson(path.join(profileDir, "package.json"), { dependencies: { "official-target-plugin": "*" } });
+ const changes = [];
+ const result = await runUpdateTransaction({ ...f.config, preflight: true, dshHome: home, profileDir }, change => changes.push(change));
+ assert.equal(result.ok, true, result.out);
+ const snapshot = changes.find(change => change.stage === "snapshotting");
+ assert.deepEqual(snapshot.preflightWarnings, [{
+  profile: "web", plugin: "official-target-marker", version: "1.0.0",
+  mismatches: ["engines.dsh: needs official-target-range, has 1.2.4"]
+ }]);
 });
 
 test("isolated missing-export failure records the actual dependency and leaves the live tree alone", async t => {
@@ -544,10 +590,16 @@ test("independent update and watchdog relaunch a temporary service after host de
  const previous={DSH_WATCH_NO_SYSTEMD:process.env.DSH_WATCH_NO_SYSTEMD,DSH_WATCH_COUNTDOWN:process.env.DSH_WATCH_COUNTDOWN,DSH_WATCH_START_TIMEOUT:process.env.DSH_WATCH_START_TIMEOUT,DSH_HOME:process.env.DSH_HOME};
  Object.assign(process.env,{DSH_WATCH_NO_SYSTEMD:"1",DSH_WATCH_COUNTDOWN:"0",DSH_WATCH_START_TIMEOUT:"5",DSH_HOME:path.join(f.base,"dsh-home")});
  let job;
- try{job=await startUpdateJob({...f.config,restart:{pid:old.pid,port:oldInfo.port,argv:[process.execPath,serverScript,String(oldInfo.port),newRecord],hostNonce:"fixture-old-host"}},{systemdRun:null});}
+ try{job=await startUpdateJob({...f.config,attempt:"fixture-attempt",restart:{pid:old.pid,port:oldInfo.port,argv:[process.execPath,serverScript,String(oldInfo.port),newRecord],hostNonce:"fixture-old-host"}},{systemdRun:null});}
  finally{for(const [key,value]of Object.entries(previous)){if(value===undefined)delete process.env[key];else process.env[key]=value;}}
  await until(()=>fs.existsSync(path.join(f.base,"started")));old.kill("SIGKILL");
  const result=await waitForUpdateJob(f.config.directory,job.id);assert.equal(result.ok,true,result.out);assert.equal(result.restarting,true,result.lastRestartError);
+ const persisted=readJson(path.join(f.config.directory,"update-state.json"));
+ assert.equal(persisted.attempt,"fixture-attempt");
+ assert.equal(persisted.restart.phase,"armed");
+ assert.equal(persisted.restart.attempt,"fixture-attempt");
+ assert.equal(persisted.restart.fromNonce,"fixture-old-host");
+ assert.equal(persisted.restart.target,f.config.target);
  watchdogPid=readJson(path.join(f.config.directory,"jobs",job.id,"watchdog-ready.json"))?.pid;
  await until(()=>fs.existsSync(newRecord),10000);
  const restarted=readJson(newRecord);assert.notEqual(restarted.pid,old.pid);assert.equal(restarted.port,oldInfo.port);assert.equal(installed(f),"1.2.4");

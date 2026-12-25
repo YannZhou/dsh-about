@@ -60,6 +60,12 @@ export function writeTree(root, version, cliVersion = null, mode) {
  fs.mkdirSync(path.join(root, "bin"), { recursive: true });
  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh", version, bin: { unrelated: "other.mjs", dsh: "bin/dsh.mjs" } }));
  fs.writeFileSync(path.join(root, "native.node"), "old native fixture");
+ if (mode === "official-compat") {
+  const appBoot = path.join(root, "node_modules", "@deepseek-ai", "dsh-app-boot");
+  fs.mkdirSync(path.join(appBoot, "lib"), { recursive: true });
+  fs.writeFileSync(path.join(appBoot, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh-app-boot", version, type: "module", main: "lib/index.js", exports: { ".": "./lib/index.js", "./package.json": "./package.json" } }));
+  fs.writeFileSync(path.join(appBoot, "lib", "index.js"), "export function evaluatePluginCompatibility(manifest, exemptions, runtimeVersion) { return { name: 'official-target-marker', version: '1.0.0', runtimeVersion, requirements: { 'engines.dsh': 'official-target-range' }, exempted: false }; }\n");
+ }
  let cli = "#!/usr/bin/env node\n";
  if (mode === "module-export") {
   const dependency = path.join(root, "node_modules", "fixture-loader");
