@@ -94,7 +94,9 @@ test("plugin update records its original profile before the installer starts",as
  try {
   fs.mkdirSync(profile,{recursive:true});fs.writeFileSync(path.join(profile,"package.json"),JSON.stringify({dependencies:{"dsh-about":"1.8.2"}}));
   const entry=path.join(fixture.installRoot,"bin","dsh.mjs");
-  fs.writeFileSync(entry,`import fs from 'node:fs';fs.copyFileSync(${JSON.stringify(stateFile)},${JSON.stringify(capture)});process.exitCode=1;`);
+  // 安装器一启动就读状态文件；installer 字段由父进程在 spawn 回调里记录，与子进程并发。
+  // 让替代安装器轮询等到 installer 落盘后再抓取状态（最多 2 秒），避免 CI 慢机上的假失败。
+  fs.writeFileSync(entry,`import fs from 'node:fs';const file=${JSON.stringify(stateFile)},out=${JSON.stringify(capture)};let text="";for(let i=0;i<100;i++){try{const state=JSON.parse(fs.readFileSync(file,'utf8'));if(state?.installer){text=JSON.stringify(state);break;}}catch{}await new Promise((resolve)=>setTimeout(resolve,20));}if(!text)text=fs.readFileSync(file,'utf8');fs.writeFileSync(out,text);process.exitCode=1;`);
   process.argv[1]=entry;
   stub.setRegistry((url)=>new Response(JSON.stringify(url.endsWith("/dsh-about")
     ? { versions: { "9.0.0": { version: "9.0.0" } } }
