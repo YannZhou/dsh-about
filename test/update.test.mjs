@@ -626,7 +626,9 @@ test("CLI verification uses the host Node even when PATH selects another node",{
  assert.equal(result.ok,true,result.out);
 });
 
-test("watchdog ignores a stale transient flag and raw-launches with preserved environment",{skip:process.platform==="win32"},async t=>{
+// 本用例模拟 systemd 瞬态环境（DSH_WATCH_IN_TRANSIENT=1）下不被旧标记误导的裸拉起，
+// 该 cgroup 判定只存在于 Linux；Windows 与 macOS 没有 systemd-run 瞬态机制。
+test("watchdog ignores a stale transient flag and raw-launches with preserved environment",{skip:process.platform!=="linux"},async t=>{
  const f=makeFixture();const readyFile=path.join(f.base,"raw-watch-ready.json"),record=path.join(f.base,"raw-service.json");
  const fakeBin=path.join(f.base,"fake-bin");fs.mkdirSync(fakeBin);
  fs.writeFileSync(path.join(fakeBin,"systemctl"),`#!${process.execPath}\nconsole.log('unknown');process.exitCode=3;`,{mode:0o755});
