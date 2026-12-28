@@ -242,12 +242,13 @@ public static class DshWindowsJobRunner
             if (ResumeThread(process.hThread) == 0xFFFFFFFF) return Failure("ResumeThread");
 
             bool cancelled = false;
+            uint waitResult = WAIT_TIMEOUT;
             for (;;)
             {
                 if (CancelRequested()) { cancelled = true; break; }
-                uint wait = WaitForSingleObject(process.hProcess, 50);
-                if (wait == WAIT_OBJECT_0) break;
-                if (wait != WAIT_TIMEOUT) return Failure("WaitForSingleObject");
+                waitResult = WaitForSingleObject(process.hProcess, 50);
+                if (waitResult == WAIT_OBJECT_0) break;
+                if (waitResult != WAIT_TIMEOUT) return Failure("WaitForSingleObject");
             }
 
             int commandExitCode;
@@ -259,7 +260,10 @@ public static class DshWindowsJobRunner
             }
             else
             {
-                uint exitCode;
+                // C#'s definite-assignment analysis does not infer that the loop
+                // only breaks after WAIT_OBJECT_0. Initialize this value so the
+                // PowerShell Add-Type compilation succeeds on Windows.
+                uint exitCode = 0;
                 // WaitForSingleObject 已确认进程退出；此时退出码恰好等于
                 // STILL_ACTIVE(259) 也是合法的真实退出码，不能据此判失败。
                 if (!GetExitCodeProcess(process.hProcess, out exitCode)) return Failure("GetExitCodeProcess");
