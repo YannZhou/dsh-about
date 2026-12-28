@@ -4,6 +4,8 @@
 
 在 DeepSeek Harness 的设置中心添加「关于」页面。
 
+![设置 → 关于 页面](assets/dsh-about.png)
+
 ## 功能
 
 - 查看 DSH 和 dsh-about 的当前版本，前往插件页更新 dsh-about。

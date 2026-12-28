@@ -76,4 +76,4 @@ dsh plugin --profile web add dsh-about   # 匿名安装应成功
 ## 随包发布的文档
 
 `package.json` 的 `files` 白名单包含 `README.md`、`RELEASE.md`、`AI-INSTALL.md`、`LICENSE`、`assets/`、`docs/`、
-`screenshots.json`（市场详情截图声明，当前为空数组；补充新版界面截图后再填写路径）、`locale/`、`icon.svg`、`test/`（供包内自检），随 npm 包一并分发。
+`screenshots.json`（市场详情截图声明，列出 `assets/dsh-about.png`；awesome-dsh-plugin 夜间构建会读取它，供 dsh-market 卡片与详情展示）、`locale/`、`icon.svg`、`test/`（供包内自检），随 npm 包一并分发。
