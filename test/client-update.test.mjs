@@ -9,9 +9,12 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 	const effects = [], states = [], refs = [], intervals = new Map(), listeners = new Map(), storage = options.sessionStorage || new Map();
 	const mountedEffects = new Map(), localStorage = options.storage || new Map();
 	const timeouts = new Map(), pluginCleanups = [], components = new Map();
-	const dicts = {}, localeListeners = new Set(), opened = [];
-	let activeLocale = options.locale || "zh", localeRevision = 0, reloads = 0;
-	let data = initial, now = 0, calls = 0, stateIndex = 0, refIndex = 0, timerId = 0, component, plugin, dirty = false;
+	const dicts = {}, localeListeners = new Set(), opened = [], openedBundles = [];
+	const pluginNavigation = options.pluginNavigation === null
+		? undefined
+		: (options.pluginNavigation || { openBundle(packageName) { openedBundles.push(packageName); } });
+	let activeLocale = options.locale || "zh", localeRevision = 0, reloads = 0, settingsCloseCalls = 0;
+	let data = initial, now = 0, calls = 0, stateIndex = 0, refIndex = 0, timerId = 0, component, cleanUpComponent = null, plugin, dirty = false;
 	const fetched = [], requests = [];
 	const okResponse = (body, init = {}) => ({
 		ok: init.ok !== undefined ? init.ok : true,
@@ -80,6 +83,7 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 			components.set(`${spec.name}:${spec.id}`, view);
 			if (spec.name === "settings.section" && spec.id === "about") component = view;
 			if (spec.name === "settings.section.icon" && spec.id === "about") components.set("icon", view);
+			if (spec.name === "plugins.bundle.settings" && spec.id === "dsh-about-cleanup") cleanUpComponent = view;
 			return () => {};
 		}
 	};
@@ -109,7 +113,6 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 			if (options.check && url.endsWith("/check")) return okResponse(options.check);
 			if (options.versions && url.endsWith("/versions")) return okResponse(options.versions);
 			if (options.pluginInfo && (url.endsWith("/plugin") || url.includes("/plugin?force=1"))) return okResponse(options.pluginInfo);
-			if (options.pluginUpdateResult && url.endsWith("/plugin-update")) return okResponse(options.pluginUpdateResult);
 			if (options.updateResponse !== undefined && url.endsWith("/update")) return okResponse(options.updateResponse);
 			if (options.source !== undefined && url.endsWith("/source")) return okResponse(options.source);
 			if (options.compatibility !== undefined && url.endsWith("/compatibility")) return okResponse(options.compatibility);
@@ -123,16 +126,28 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 	vm.runInContext(fs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8"), context);
 	plugin.apply({
 		effect(fn) { const cleanup = fn(); if (typeof cleanup === "function") pluginCleanups.push(cleanup); return cleanup; },
-		get(name) { return name === "profileContext" ? options.profileContext : undefined; },
+		get(name) {
+			if (name === "profileContext") return options.profileContext;
+			if (name === "pluginNavigation") return pluginNavigation;
+			return undefined;
+		},
 		locale, slots: slotTable
 	});
-	const render = () => { stateIndex = refIndex = 0; effects.length = 0; return component(); };
+	if (options.rootCleanup && cleanUpComponent !== null) component = cleanUpComponent;
+	const render = () => {
+		stateIndex = refIndex = 0;
+		effects.length = 0;
+		if (!component) throw new Error("fixture component is not registered");
+		return component(options.rootCleanup
+			? { subject: options.subject || { kind: "bundle", pkg: { name: "dsh-about", version: "2.1.0", enabled: true, official: false, owned: false, availability: "installed", rows: [] } } }
+			: { close: () => { settingsCloseCalls += 1; } });
+	};
 	const commitEffects = () => {
 		for (const [index, effect] of effects.entries()) {
 			const source = effect.fn.toString();
 			// 组件现在等 /describe 落地后才决定 npm/桌面分支；测试默认也挂载 describe，
 			// 避免在「未知态」下断言更新区（真实页面同样会先拿 describe）。
-			const selected = source.includes('ENDPOINT + "/describe"') || source.includes('"/update-status"') || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen") || source.includes("locale.subscribe") || source.includes('"/auth-device/poll"') || source.includes("pluginUpdateStore.set(pluginHasUpdate)") || source.includes("subscribeRestartWatch") || (options.mountReleases && source.includes('"/releases"')) || (options.mountPlugin && source.includes("loadPluginInfo(false)")) || (options.mountSource && source.includes('"/source"')) || (options.mountCompatibility && source.includes('"/compatibility"'));
+			const selected = source.includes('ENDPOINT + "/describe"') || source.includes('"/update-status"') || (options.mountAuth && source.includes('ENDPOINT + "/auth"')) || ((options.mountCleanup || options.rootCleanup) && (source.includes('ENDPOINT + "/cleanup"') || source.includes("isOurBundle"))) || source.includes("loadFailureHistory()") || source.includes("historyMenuOpen") || source.includes("locale.subscribe") || source.includes('"/auth-device/poll"') || source.includes("pluginUpdateStore.set(pluginHasUpdate)") || source.includes("subscribeRestartWatch") || (options.mountReleases && source.includes('"/releases"')) || (options.mountPlugin && source.includes("loadPluginInfo(false)")) || (options.mountSource && source.includes('"/source"')) || (options.mountCompatibility && source.includes('"/compatibility"'));
 			if (!selected) continue;
 			const previous = mountedEffects.get(index);
 			if (previous && effect.deps?.every((value, i) => Object.is(value, previous.deps?.[i]))) continue;
@@ -174,7 +189,10 @@ function mountStatus(initial = { ok: true, inProgress: false, stage: "idle" }, o
 		get fetched() { return fetched; },
 		get requests() { return requests; },
 		get reloads() { return reloads; },
+		get settingsCloseCalls() { return settingsCloseCalls; },
 		get opened() { return opened; },
+		get openedBundles() { return openedBundles; },
+		get cleanUpRegistered() { return cleanUpComponent !== null; },
 		setBodyText(text) { document.body.innerText = text; },
 		get timeouts() { return [...timeouts.values()].map((timer) => timer.ms); },
 		get intervalMs() { return [...intervals.values()].map((timer) => timer.ms); },
@@ -244,12 +262,12 @@ test("compatibility warnings refresh on focus and clear after plugins are fixed"
 	page.cleanup();
 });
 
-test("plugin recovery errors are displayed in the plugin dialog", async () => {
+test("legacy plugin update status records are ignored by the About page", async () => {
 	const page = mountStatus({ ok: true, id: "plugin-job", kind: "plugin", target: "1.8.3", inProgress: false, needsRecovery: true, result: { ok: false, error: "fixture plugin recovery", out: "" } });
 	await page.flush();
 	const tree = JSON.stringify(page.render());
-	assert.match(tree, /fixture plugin recovery/);
-	assert.match(tree, /dsh-about-plugin-dialog/);
+	assert.doesNotMatch(tree, /fixture plugin recovery/, "插件自更新已移到官方插件页面，本页不再展示其失败弹窗");
+	assert.doesNotMatch(tree, /dsh-about-plugin-dialog/);
 	page.cleanup();
 });
 
@@ -263,6 +281,9 @@ function findNode(tree, predicate) {
 	return null;
 }
 const buttonByText = (tree, text) => findNode(tree, (node) => node.type === "button" && node.children?.includes(text));
+const textOfTree = (node) => typeof node === "string" ? node : Array.isArray(node) ? node.map(textOfTree).join("") : node && typeof node === "object" ? textOfTree(node.children) : "";
+const buttonWithText = (tree, text) => findNode(tree, (node) => node.type === "button" && textOfTree(node.children).includes(text));
+const authStatusButtonOf = (tree) => findNode(tree, (node) => node.type === "button" && node.props?.className?.includes("dsh-about-auth-status-btn"));
 const jsonResponse = (body) => ({ ok: true, status: 200, json: async () => body });
 async function openPickerAndInstall(page) {
 	const checkButton = buttonByText(page.render(), "检查更新");
@@ -402,6 +423,9 @@ test("covered failures stay out of the surface list but remain in the history me
 	await page.flush();
 	const dialog = findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-history-title");
 	assert(dialog);
+	assert.match(dialog.props.className, /dsh-about-dialog-morph/, "历史弹窗从悬停预览的位置展开");
+	assert.match(findNode(page.render(), node => node.props?.className?.includes("dsh-about-overlay-morph")).props.className, /dsh-about-overlay-morph/);
+	assert.match(findNode(page.render(), node => node.props?.className?.includes("dsh-about-bang-modal-open")).props.className, /dsh-about-bang-modal-open/, "打开二级菜单时收起悬停预览");
 	assert.match(JSON.stringify(dialog), /旧版本的 npm 安装超时/);
 	assert.match(JSON.stringify(dialog), /已被新版本覆盖/);
 	assert.match(JSON.stringify(dialog), /共 1 条，均已覆盖/);
@@ -715,6 +739,35 @@ test("desktop managed: alpha release rows are marked as not installable from the
 	page.cleanup();
 });
 
+test("release notes header keeps the short bracket after the title and aligns refresh to the right", async () => {
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		mountReleases: true,
+		releases: {
+			ok: true, fresh: false,
+			releases: [
+				{ version: "2.0.8", kind: "latest", prerelease: false, publishedAt: "2026-12-25", body: "" }
+			]
+		}
+	});
+	await page.flush();
+	await page.flush();
+	await page.flush();
+	const head = findNode(page.render(), (node) => node.props?.className === "dsh-about-releases-head");
+	assert(head, "版本更新记录标题行存在");
+	assert.equal(head.children[0].children[0], "版本更新记录");
+	assert.equal(head.children[0].props.className, "dsh-about-releases-title");
+	assert.equal(head.children[1].children[0], "（官方GitHub最多拉取10个版本）", "括号内的短说明紧跟在标题后");
+	assert.equal(head.children[2], null, "未失败时不渲染拉取失败角标");
+	assert.equal(head.children[3].type, "button", "刷新按钮在标题行最右侧");
+	assert.deepEqual(head.children[3].children, ["刷新"]);
+	assert.equal(head.children[3].props.className, "dsh-about-btn dsh-about-refresh");
+	assert.doesNotMatch(JSON.stringify(head), /每日首次打开|刷新同时检查插件版本|官方 GitHub ·/, "旧的括号说明行已删除");
+	const source = fs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+	assert.match(source, /\.dsh-about-refresh \{[^}]*margin-left: auto/, "刷新按钮需要靠右对齐");
+	page.cleanup();
+});
+
 test("npm mode still renders the check-update button and no desktop banner (regression)", async () => {
 	const page = mountStatus(undefined, { mountDescribe: true, describe: { ok: true, platform: "linux x64", version: "0.2.2-rc.5" } });
 	await page.flush();
@@ -755,32 +808,52 @@ test("desktop managed: no npm-only requests and no sourceHint pointing at remove
 	page.cleanup();
 });
 
-test("plugin update with restartRequired tells the user to reopen the desktop app and never shows auto-restart", async () => {
+test("clicking the plugin version opens the official plugin page instead of self-updating", async () => {
 	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
 		mountDescribe: true,
 		mountPlugin: true,
 		describe: desktopDescribe,
-		pluginInfo: { ok: true, version: "2.0.1", latest: "2.0.2", newest: "2.0.2", updateAvailable: true, installMode: "npm", profile: "desktop", source: "npm" },
-		pluginUpdateResult: { ok: true, version: "2.0.2", restarting: false, restartRequired: true }
+		pluginInfo: { ok: true, version: "2.0.1", latest: "2.0.2", newest: "2.0.2", updateAvailable: true, installMode: "npm", profile: "desktop", source: "npm" }
+	});
+	await page.flush();
+	await page.flush();
+	const authButton = authStatusButtonOf(page.render());
+	assert(authButton, "认证状态按钮存在");
+	await authButton.props.onClick();
+	await page.flush();
+	assert(findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-auth-dialog-title"), "认证二级窗口已打开");
+	const versionLink = findNode(page.render(), node => node.type === "button" && node.props?.className?.includes("dsh-about-ver-link"));
+	assert(versionLink, "插件版本行可点击");
+	assert.equal(versionLink.props.title, "点击前往官方插件页面更新到 v2.0.2");
+	await versionLink.props.onClick();
+	await page.flush();
+	assert.equal(findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-auth-dialog-title"), null, "跳转官方插件页面前认证二级窗口自动关闭");
+	assert.equal(page.settingsCloseCalls, 1, "跳转官方插件页面时调用宿主下发的 close() 关闭设置界面");
+	assert.deepEqual(page.openedBundles, ["dsh-about"], "点击版本号应跳转到官方插件页面（Plugins → dsh-about）");
+	assert.equal(page.requests.some((entry) => entry.url.endsWith("/plugin-update")), false, "客户端不应再调用本插件自更新端点");
+	const text = JSON.stringify(page.render());
+	assert.doesNotMatch(text, /dsh-about-plugin-dialog-title/, "不再出现本插件的自更新弹窗");
+	assert.doesNotMatch(text, /更新 dsh-about 插件/, "不再出现本插件的自更新弹窗");
+	page.cleanup();
+});
+
+test("plugin version click falls back to the project page when official navigation is unavailable", async () => {
+	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
+		mountDescribe: true,
+		mountPlugin: true,
+		pluginNavigation: null,
+		pluginInfo: { ok: true, version: "2.0.7", latest: "2.0.7", newest: "2.0.7", updateAvailable: false, installMode: "npm", profile: "web", source: "npm" }
 	});
 	await page.flush();
 	await page.flush();
 	const versionLink = findNode(page.render(), node => node.type === "button" && node.props?.className?.includes("dsh-about-ver-link"));
 	assert(versionLink, "插件版本行可点击");
+	assert.equal(versionLink.props.title, "点击前往官方插件页面");
 	await versionLink.props.onClick();
-	await page.flush();
-	const updateButton = findNode(page.render(), node => node.type === "button" && node.children?.includes("更新到 v2.0.2"));
-	assert(updateButton, "插件更新弹窗已打开");
-	assert.match(JSON.stringify(page.render()), /装完后需要退出并重新打开 DeepSeek Harness 才会生效/);
-	await updateButton.props.onClick();
-	await page.flush();
-	await page.flush();
-	const text = JSON.stringify(page.render());
-	assert.match(text, /插件 v2\.0\.2 已安装。请退出并重新打开 DeepSeek Harness 才会加载新插件/);
-	assert.match(text, /插件已更新，需要重新启动桌面应用/);
-	assert.doesNotMatch(text, /正在自动重启/);
-	assert.doesNotMatch(text, /正在重启 dsh/);
-	assert.doesNotMatch(text, /请手动运行：dsh web/);
+	assert.equal(page.opened.length, 1, "旧宿主没有官方插件页导航时打开项目主页");
+	assert.equal(page.opened[0].url, "https://github.com/YannZhou/dsh-about");
+	assert.equal(page.openedBundles.length, 0);
+	assert.equal(page.settingsCloseCalls, 1, "旧宿主退回项目页时同样关闭设置界面");
 	page.cleanup();
 });
 
@@ -1148,6 +1221,87 @@ test("reselecting a version after a background failure loads /versions when it w
 
 /* ───────────── 设备码授权 ───────────── */
 
+test("GitHub auth status button is compact, colored by state, and opens a tutorial dialog", async () => {
+	const page = mountStatus(undefined, { mountDescribe: true, mountAuth: true });
+	await page.flush();
+	await page.flush();
+	const tree = page.render();
+	const authButton = authStatusButtonOf(tree);
+	assert(authButton, "认证行有认证状态按钮");
+	assert.match(authButton.props.className, /dsh-about-auth-status-btn-unauth/, "未认证按钮为红色状态样式");
+	assert.equal(textOfTree(authButton.children), "未认证");
+	assert.equal(authButton.props.title, "未认证，点击认证");
+	assert.equal(buttonWithText(tree, "在线认证"), null, "在线认证不是行内常驻按钮");
+	assert.equal(buttonWithText(tree, "令牌认证"), null, "令牌认证不是行内常驻按钮");
+	assert.equal(buttonByText(tree, "自定义"), null, "不再保留「自定义」按钮");
+	await authButton.props.onClick();
+	await page.flush();
+	const dialog = findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-auth-dialog-title");
+	assert(dialog, "点击认证状态按钮后弹出二级窗口");
+	assert.match(dialog.props.className, /dsh-about-auth-dialog dsh-about-dialog-morph/, "认证窗口从状态按钮放大");
+	assert(authButton.props.ref, "已认证/未认证按钮保留共享过渡锚点");
+	assert(findNode(page.render(), node => node.props?.className?.includes("dsh-about-overlay-morph")), "弹窗遮罩与按钮共享进场时序");
+	assert.equal(dialog.props.role, "dialog");
+	assert.equal(dialog.props["aria-modal"], "true");
+	assert.match(textOfTree(dialog), /推荐使用在线认证/);
+	assert.match(textOfTree(dialog), /使用教程/);
+	const onlineOption = buttonWithText(dialog, "在线认证");
+	const tokenOption = buttonWithText(dialog, "令牌认证");
+	assert(onlineOption, "二级窗口包含「在线认证」选项");
+	assert(tokenOption, "二级窗口包含「令牌认证」选项");
+	await tokenOption.props.onClick();
+	await page.flush();
+	const tokenDetail = findNode(page.render(), node => node.props?.className === "dsh-about-auth-detail");
+	assert(tokenDetail, "选择令牌认证后下方显示教程与面板");
+	assert.match(textOfTree(tokenDetail), /令牌认证 · 使用教程/);
+	assert.match(textOfTree(tokenDetail), /Personal access tokens/);
+	assert.match(textOfTree(tokenDetail), /复制生成的令牌/);
+	assert(findNode(page.render(), node => node.props?.className === "dsh-about-auth-input"), "选择令牌认证后显示 token 输入框");
+	const onlineAgain = buttonWithText(page.render(), "在线认证");
+	assert(onlineAgain, "窗口内仍保留两个选项可切换");
+	await onlineAgain.props.onClick();
+	await page.flush();
+	const deviceDetail = findNode(page.render(), node => node.props?.className === "dsh-about-auth-detail");
+	assert.match(textOfTree(deviceDetail), /在线认证 · 使用教程/);
+	assert.match(textOfTree(deviceDetail), /把本窗口显示的授权码输入到 GitHub 授权页/);
+	assert(buttonWithText(page.render(), "开始认证"), "选择「在线认证」后显示在线认证流程");
+	const close = findNode(page.render(), node => node.type === "button" && node.children?.includes("关闭"));
+	assert(close, "二级窗口有「关闭」按钮");
+	assert.equal(close.props.ref, undefined, "认证弹窗关闭时不再使用关闭按钮作为动画中间锚点");
+	await close.props.onClick();
+	await page.flush();
+	assert.equal(findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-auth-dialog-title"), null, "关闭二级窗口");
+	page.cleanup();
+});
+
+test("GitHub auth status button turns green and says 已认证 once authenticated", async () => {
+	const page = mountStatus(undefined, {
+		mountDescribe: true,
+		mountAuth: true,
+		handleFetch: async (url) => {
+			if (url.endsWith("/auth")) return jsonResponse({
+				ok: true, configured: true, fromEnv: false, masked: "ghp_…abcd", deviceAvailable: true
+			});
+			return undefined;
+		}
+	});
+	await page.flush();
+	await page.flush();
+	const tree = page.render();
+	const authButton = authStatusButtonOf(tree);
+	assert(authButton, "认证状态按钮存在");
+	assert.equal(textOfTree(authButton.children), "已认证");
+	assert.match(authButton.props.className, /dsh-about-auth-status-btn-auth/, "已认证按钮为绿色状态样式");
+	assert.equal(authButton.props.title, "已认证，点击管理认证");
+	assert.doesNotMatch(JSON.stringify(tree), /未认证出口IP限60次每小时/, "认证后不再显示未认证提醒");
+	await authButton.props.onClick();
+	await page.flush();
+	const dialog = findNode(page.render(), node => node.props?.["aria-labelledby"] === "dsh-about-auth-dialog-title");
+	assert.match(textOfTree(dialog), /当前已认证：ghp_…abcd/);
+	assert.match(dialog.props.className, /dsh-about-auth-dialog dsh-about-dialog-morph/, "已认证状态同样从按钮放大");
+	page.cleanup();
+});
+
 test("device authorization stops waiting when the host reports an idle session", async () => {
 	const page = mountStatus(undefined, {
 		handleFetch: async (url) => {
@@ -1160,8 +1314,12 @@ test("device authorization stops waiting when the host reports an idle session",
 		}
 	});
 	await page.flush();
-	const online = buttonByText(page.render(), "在线认证");
-	assert(online);
+	const authButton = authStatusButtonOf(page.render());
+	assert(authButton, "认证按钮存在");
+	await authButton.props.onClick();
+	await page.flush();
+	const online = buttonWithText(page.render(), "在线认证");
+	assert(online, "认证二级窗口包含在线认证选项");
 	await online.props.onClick();
 	await page.flush();
 	const start = buttonByText(page.render(), "开始认证");
@@ -1202,8 +1360,14 @@ test("source picker labels the combobox and latency buttons do not switch the so
 	assert(findNode(tree, node => node.props?.id === "dsh-about-source-label"), "combobox 的可见标签存在");
 	await combobox.props.onClick();
 	await page.flush();
-	const option = findNode(page.render(), node => node.props?.role === "option" && JSON.stringify(node).includes("镜像源"));
+	const openedTree = page.render();
+	const drop = findNode(openedTree, node => node.props?.className?.includes("dsh-about-source-drop-open"));
+	assert(drop, "菜单展开时挂载高度展开过渡");
+	assert(findNode(drop, node => node.props?.className === "dsh-about-source-drop-inner"), "更新源展开区域带动后续内容下移");
+	const option = findNode(openedTree, node => node.props?.role === "option" && JSON.stringify(node).includes("镜像源"));
 	assert(option);
+	assert.equal(findNode(openedTree, node => node.props?.role === "option" && JSON.stringify(node).includes("官方源")).props.style.animationDelay, "0ms");
+	assert.equal(option.props.style.animationDelay, "14ms", "更新源选项按从上到下的顺序显现");
 	const latencyButton = findNode(option, node => node.type === "button");
 	assert(latencyButton);
 	let prevented = false;
@@ -1216,6 +1380,225 @@ test("source picker labels the combobox and latency buttons do not switch the so
 	await page.flush();
 	assert.equal(prevented, false, "内部检测按钮的键盘事件不应被选项行拦截");
 	assert.equal(page.requests.filter(entry => entry.url.endsWith("/source") && entry.init?.method === "POST").length, 0, "不应对非当前源误触发切换");
+	const closeCombobox = findNode(page.render(), node => node.props?.role === "combobox");
+	await closeCombobox.props.onClick();
+	await page.flush();
+	const closingDrop = findNode(page.render(), node => node.props?.className?.includes("dsh-about-source-drop-closing"));
+	assert(closingDrop, "收起时保留菜单，由容器裁切内容");
+	assert.equal(closingDrop.props["aria-hidden"], true);
+	for (const name of ["官方源", "镜像源"]) {
+		const row = findNode(closingDrop, node => node.props?.role === "option" && JSON.stringify(node).includes(name));
+		assert(row);
+		assert.equal(row.props.style?.animationDelay, undefined, "收起时不逐行提前淡出");
+	}
+	page.cleanup();
+});
+
+test("the source picker and check action wait for each other and discard the previous result", async () => {
+	let finishSwitch, finishCheck;
+	const page = mountStatus(undefined, {
+		mountSource: true,
+		source: {
+			ok: true, current: "official", resolvedHost: "https://registry.npmjs.org/",
+			sources: [{ id: "official", label: "官方源", host: "https://registry.npmjs.org/" },
+				{ id: "npmmirror", label: "镜像源", host: "https://registry.npmmirror.com/" }]
+		},
+		handleFetch: async (url, init) => {
+			if (url.endsWith("/source") && init.method === "POST") return new Promise(resolve => { finishSwitch = resolve; });
+			if (url.endsWith("/check")) return new Promise(resolve => { finishCheck = resolve; });
+		}
+	});
+	await page.flush();
+	await page.flush();
+	findNode(page.render(), node => node.props?.role === "combobox").props.onClick();
+	await page.flush();
+	const mirror = () => findNode(page.render(), node => node.props?.role === "option" && textOfTree(node).includes("镜像源"));
+	buttonByText(page.render(), "检查更新").props.onClick();
+	await page.flush();
+	assert.equal(mirror().props["aria-disabled"], true);
+	mirror().props.onClick();
+	assert.equal(finishSwitch, undefined);
+	finishCheck(jsonResponse({ ok: false, error: "old source failed" }));
+	await page.flush();
+	assert.match(textOfTree(page.render()), /old source failed/);
+	mirror().props.onClick();
+	await page.flush();
+	assert.equal(buttonByText(page.render(), "检查更新").props.disabled, true);
+	finishSwitch(jsonResponse({ ok: true, current: "npmmirror", resolvedHost: "https://registry.npmmirror.com/" }));
+	await page.flush();
+	assert.equal(mirror().props["aria-selected"], true);
+	assert.equal(buttonByText(page.render(), "检查更新").props.disabled, false);
+	assert.doesNotMatch(textOfTree(page.render()), /old source failed/);
+	page.cleanup();
+});
+
+test("source latency tests run in parallel across all three sources", async () => {
+	const resolvers = {};
+	const page = mountStatus(undefined, {
+		mountDescribe: true,
+		mountSource: true,
+		source: {
+			ok: true, current: "official", resolvedHost: "https://registry.npmjs.org/",
+			sources: [
+				{ id: "official", label: "官方源", host: "https://registry.npmjs.org/" },
+				{ id: "npmmirror", label: "镜像源", host: "https://registry.npmmirror.com/" },
+				{ id: "local", label: "本地配置", host: "https://registry.npmjs.org/" }
+			]
+		},
+		handleFetch: async (url, init) => {
+			if (!url.endsWith("/ping")) return undefined;
+			const body = JSON.parse(init.body);
+			const reply = await new Promise((resolve) => { resolvers[body.source] = resolve; });
+			return jsonResponse({ ok: true, source: body.source, ...reply });
+		}
+	});
+	await page.flush();
+	await page.flush();
+	const combobox = findNode(page.render(), node => node.props?.role === "combobox");
+	assert(combobox, "更新源下拉触发器存在");
+	await combobox.props.onClick();
+	await page.flush();
+	const optionOf = (label) => findNode(page.render(), node => node.props?.role === "option" && textOfTree(node).includes(label));
+	const pingButtonOf = (label) => findNode(optionOf(label), node => node.type === "button");
+	await pingButtonOf("官方源").props.onClick();
+	await pingButtonOf("镜像源").props.onClick();
+	await pingButtonOf("本地配置").props.onClick();
+	await page.flush();
+	assert.equal(page.requests.filter(entry => entry.url.endsWith("/ping")).length, 3, "三个源应能同时发起延迟检测");
+	assert.match(JSON.stringify(optionOf("官方源")), /检测中…/);
+	assert.match(JSON.stringify(optionOf("镜像源")), /检测中…/);
+	assert.match(JSON.stringify(optionOf("本地配置")), /检测中…/);
+	resolvers.official({ ok: true, ms: 12 });
+	resolvers.npmmirror({ ok: true, ms: 34 });
+	await page.flush();
+	assert.match(JSON.stringify(optionOf("官方源")), /12 ms/);
+	assert.match(JSON.stringify(optionOf("镜像源")), /34 ms/);
+	assert.match(JSON.stringify(optionOf("本地配置")), /检测中…/, "先返回的源不应把还在测的另一个源标记清掉");
+	resolvers.local({ ok: false, error: "fixture timeout" });
+	await page.flush();
+	assert.match(JSON.stringify(optionOf("本地配置")), /不可达/);
+	assert.doesNotMatch(JSON.stringify(optionOf("官方源")), /检测中…/);
+	page.cleanup();
+});
+
+test("plugin settings page offers retention choices, diagnostics, and snapshots with version and creation time", async () => {
+	const cleanupData = {
+		ok: true,
+		settings: { diagnosticRetention: "7d", backupKeep: 1 },
+		backups: [
+			{ name: "dsh-0.4.0-alpha.1-1798349814593-11707", version: "0.4.0-alpha.1", createdAt: 1798349814593, kept: true },
+			{ name: "dsh-0.3.0-rc.3-1797000000000-1234", version: "0.3.0-rc.3", createdAt: 1797000000000, kept: false }
+		],
+		failures: [
+			{ id: "f1", target: "0.4.0-rc.1", finishedAt: 1798349814593, stage: "preflight", summary: "npm error code E404", superseded: false },
+			{ id: "f2", target: "0.3.0-rc.3", finishedAt: 1797000000000, stage: "verifying", summary: "old failure", superseded: true }
+		],
+		now: 1798349814593
+	};
+	let savedBody = null;
+	const page = mountStatus(undefined, {
+		rootCleanup: true,
+		mountCleanup: true,
+		handleFetch: async (url, init) => {
+			if (!url.endsWith("/cleanup")) return undefined;
+			if (init && init.method === "POST") {
+				savedBody = JSON.parse(init.body);
+				const next = { ...cleanupData, settings: { ...cleanupData.settings, ...savedBody } };
+				if (savedBody.diagnosticRetention === "today") next.failures = cleanupData.failures.slice(0, 1);
+				if (savedBody.backupKeep === 2) next.backups = cleanupData.backups.map((snapshot) => ({ ...snapshot, kept: true }));
+				return jsonResponse(next);
+			}
+			return jsonResponse(cleanupData);
+		}
+	});
+	await page.flush();
+	await page.flush();
+	const tree = page.render();
+	const text = textOfTree(tree);
+	assert.match(text, /自动清理设置/);
+	assert.match(text, /诊断历史保留时长/);
+	assert.match(text, /当天/);
+	assert.match(text, /7 天/);
+	assert.match(text, /30 天/);
+	assert.match(text, /永久/);
+	assert.match(text, /诊断历史/);
+	assert.match(text, /npm error code E404/);
+	assert.match(text, /old failure/);
+	assert.match(text, /旧版完整快照保留份数/);
+	assert.match(text, /v0\.4\.0-alpha\.1/);
+	assert.match(text, /v0\.3\.0-rc\.3/);
+	assert.match(text, /创建于/);
+	const keepOne = buttonWithText(tree, "最近 1 份");
+	const keepTwo = buttonWithText(tree, "最近 2 份");
+	assert.equal(keepOne.props["aria-pressed"], true);
+	assert.equal(keepTwo.props["aria-pressed"], false);
+	assert.equal(buttonWithText(tree, "7 天").props["aria-pressed"], true);
+	assert.equal(text.split("v0.4.0-alpha.1").length - 1, 1, "快照版本只在明细中出现一次");
+	assert(text.indexOf("最近 2 份") < text.indexOf("npm error"), "两个设置都在历史明细之前");
+	assert.match(text, /保留中/);
+	assert.match(text, /待清理/);
+	const dayOption = buttonWithText(tree, "当天");
+	await dayOption.props.onClick();
+	await page.flush();
+	assert.deepEqual(savedBody, { diagnosticRetention: "today" });
+	assert.match(textOfTree(page.render()), /已保存并自动清理/);
+	const keepTwoAgain = buttonWithText(page.render(), "最近 2 份");
+	await keepTwoAgain.props.onClick();
+	await page.flush();
+	assert.deepEqual(savedBody, { backupKeep: 2 });
+	assert.equal(buttonWithText(page.render(), "最近 2 份").props["aria-pressed"], true);
+	savedBody = null;
+	buttonWithText(page.render(), "最近 1 份").props.onClick();
+	await page.flush();
+	assert.match(textOfTree(page.render()), /将删除 1 份较早的快照/);
+	buttonWithText(page.render(), "取消").props.onClick();
+	await page.flush();
+	assert.equal(savedBody, null);
+	buttonWithText(page.render(), "最近 1 份").props.onClick();
+	await page.flush();
+	buttonWithText(page.render(), "确认清理").props.onClick();
+	await page.flush();
+	assert.deepEqual(savedBody, { backupKeep: 1 });
+	page.cleanup();
+});
+
+test("cleanup settings offer a read retry and distinguish deferred cleanup, partial failures and save errors", async () => {
+	let reads = 0;
+	const page = mountStatus(undefined, {
+		rootCleanup: true,
+		handleFetch: async (url, init) => {
+			if (!url.endsWith("/cleanup")) return undefined;
+			if (init?.method !== "POST") {
+				if (++reads === 1) throw new Error("offline");
+				return jsonResponse({ ok: true, settings: { diagnosticRetention: "30d", backupKeep: 1 } });
+			}
+			const patch = JSON.parse(init.body);
+			if (patch.diagnosticRetention === "today") return jsonResponse({ ok: false, error: "disk full" });
+			return jsonResponse({ ok: true, settings: { backupKeep: 1, ...patch }, cleanup: {
+				skipped: patch.diagnosticRetention === "7d", failed: patch.diagnosticRetention === "never"
+			} });
+		}
+	});
+	await page.flush();
+	buttonWithText(page.render(), "重新加载").props.onClick();
+	await page.flush();
+	assert.match(textOfTree(page.render()), /暂无快照.*暂无诊断记录/);
+	for (const [label, expected] of [["7 天", /已保存，更新或恢复任务结束后再清理/], ["永久", /部分文件未能清理/], ["当天", /保存失败.*disk full/]]) {
+		buttonWithText(page.render(), label).props.onClick();
+		await page.flush();
+		assert.match(textOfTree(page.render()), expected);
+		assert.doesNotMatch(textOfTree(page.render()), /已保存并自动清理/);
+	}
+	assert.equal(buttonWithText(page.render(), "永久").props["aria-pressed"], true);
+	page.cleanup();
+});
+
+test("plugin settings cleanup panel renders nothing for other bundles", async () => {
+	const page = mountStatus(undefined, {
+		rootCleanup: true,
+		subject: { kind: "bundle", pkg: { name: "some-other-plugin", enabled: true, rows: [] } }
+	});
+	assert.equal(page.render(), null);
 	page.cleanup();
 });
 
@@ -1263,7 +1646,12 @@ test("window.open falls back to the fixed GitHub device page for non-GitHub veri
 		}
 	});
 	await page.flush();
-	const online = buttonByText(page.render(), "在线认证");
+	const authButton = authStatusButtonOf(page.render());
+	assert(authButton);
+	await authButton.props.onClick();
+	await page.flush();
+	const online = buttonWithText(page.render(), "在线认证");
+	assert(online, "认证二级窗口包含在线认证选项");
 	await online.props.onClick();
 	await page.flush();
 	const start = buttonByText(page.render(), "开始认证");
@@ -1336,7 +1724,12 @@ test("device authorization expiry is enforced on the client even without a host 
 		}
 	});
 	await page.flush();
-	const online = buttonByText(page.render(), "在线认证");
+	const authButton = authStatusButtonOf(page.render());
+	assert(authButton);
+	await authButton.props.onClick();
+	await page.flush();
+	const online = buttonWithText(page.render(), "在线认证");
+	assert(online, "认证二级窗口包含在线认证选项");
 	await online.props.onClick();
 	await page.flush();
 	const start = buttonByText(page.render(), "开始认证");
@@ -1448,41 +1841,6 @@ test("idle /update-status polling after a DSH restart result does not disarm the
 	await page.runIntervals(1000, 2);
 	await page.flush();
 	assert.equal(page.reloads, 1);
-	page.cleanup();
-});
-
-test("plugin self-update survives idle /update-status polling and auto-refreshes", async () => {
-	let readyReply = { ok: true, ready: false, reason: "old-process", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000, pluginVersion: "2.0.1" };
-	const page = mountStatus({ ok: true, inProgress: false, stage: "idle" }, {
-		mountDescribe: true,
-		mountPlugin: true,
-		describe: { ok: true, platform: "linux x64", version: "1.0.0", nonce: "old-nonce", uptimeMs: 5000 },
-		pluginInfo: { ok: true, version: "2.0.1", latest: "2.0.2", newest: "2.0.2", updateAvailable: true, installMode: "npm", profile: "web", source: "npm", nonce: "old-nonce" },
-		pluginUpdateResult: { ok: true, version: "2.0.2", restarting: true, hostNonce: "old-nonce" },
-		ready: () => readyReply
-	});
-	await page.flush();
-	await page.flush();
-	const versionLink = findNode(page.render(), node => node.type === "button" && node.props?.className?.includes("dsh-about-ver-link"));
-	assert(versionLink, "插件版本行可点击");
-	await versionLink.props.onClick();
-	await page.flush();
-	const updateButton = findNode(page.render(), node => node.type === "button" && node.children?.includes("更新到 v2.0.2"));
-	assert(updateButton, "插件更新弹窗已打开");
-	await updateButton.props.onClick();
-	await page.flush();
-	await page.flush();
-	assert(page.storage.get("dsh-about-reload-watch"), "插件更新开始后应布防");
-	assert.match(page.requests.find((entry) => entry.url.endsWith("/plugin-update")).init.body, /"attempt"/, "插件自更新请求必须带 attempt");
-	page.advance(16000);
-	await page.tick();
-	await page.flush();
-	assert.equal(page.storage.has("dsh-about-reload-watch"), true, "插件自更新的看门狗不能被空闲轮询解除");
-	readyReply = { ok: true, ready: true, reason: "ok", version: "1.0.0", nonce: "new-nonce", uptimeMs: 1000, pluginVersion: "2.0.2" };
-	page.advance(1000);
-	await page.runIntervals(1000, 2);
-	await page.flush();
-	assert.equal(page.reloads, 1, "插件自更新就绪后应自动刷新");
 	page.cleanup();
 });
 

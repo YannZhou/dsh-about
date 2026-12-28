@@ -2,7 +2,7 @@
 
 > 一句话概括：dsh-about 是**一个宿主侧 HTTP 服务（`lib/index.js`）+ 一个设置页客户端半体（`lib/client.js`）**，
 > 只回答三个问题：**当前 DSH 是什么版本？有没有更新？怎么安全地装上？**
-> 官方桌面端只读（更新交给桌面应用），npm / CLI 宿主可一键更新 DSH 本体，插件自己也能自更新。
+> 官方桌面端只读（更新交给桌面应用），npm / CLI 宿主可一键更新 DSH 本体，插件版本号跳转到官方插件页面更新。
 
 文档里的「宿主」= 运行插件后端的那半体（Node / Electron-as-Node 进程）；「客户端」= 设置页里「关于」分区的浏览器代码。
 
@@ -30,13 +30,13 @@ flowchart TD
     C1["客户端挂载"] --> C2["并发请求 describe / source / auth /<br/>compatibility / releases / update-status / plugin"]
     C2 --> C3{"desktop.managed ?"}
     C3 -- "true（官方桌面端）" --> C4["只读版：版本信息 + 版本更新记录<br/>一行蓝字说明（占一行、带分隔线）"]
-    C3 -- "false（npm / CLI）" --> C5["完整版：更新源 / 检查更新 / 一键更新<br/>报错历史 / 插件自更新"]
+    C3 -- "false（npm / CLI）" --> C5["完整版：更新源 / 检查更新 / 一键更新<br/>报错历史 / 认证二级窗口 / 版本更新记录"]
   end
 
-  subgraph write_ops["三个写操作"]
+  subgraph write_ops["操作入口"]
     D1["检查更新 POST /check<br/>（只读，不写盘）"]
     D2["一键更新 DSH POST /update<br/>（独立 worker 事务 + 看护重启）"]
-    D3["插件自更新 POST /plugin-update<br/>（dsh plugin add + 自动/手动重启）"]
+    D3["插件版本号 → 官方插件页面<br/>（pluginNavigation.openBundle → Plugins）"]
   end
 
   install_phase --> host_boot --> about_page
@@ -89,7 +89,7 @@ flowchart TD
 | 状态 | 作用 |
 |---|---|
 | `PROCESS_NONCE` | 每进程随机身份，客户端判断「重启后是不是新进程」用（防「装了新版但还没退出的旧进程」冒充） |
-| `desktop` | 桌面端判定结果，决定 `/update` 硬拦截、检查口径、自更新是否自动重启 |
+| `desktop` | 桌面端判定结果，决定 `/update` 硬拦截与检查口径 |
 | `restartArmed` / `lastRestartError` | 自动重启是否已布防 / 布防失败原因（随 `/describe`、`/plugin` 下发） |
 | `updateInFlight` / `pluginUpdateInFlight` | 两个写操作的进程内互斥 |
 | `activeSourceId` | 当前更新源（磁盘 `source.json` 读入，可切换） |
@@ -224,7 +224,7 @@ flowchart LR
 
 | 阶段 | 写入方 | 含义 |
 |---|---|---|
-| `armed` | 布防方（update-worker / 插件自更新） | 已布防看护，等新进程起来；带 `attempt/target/fromNonce` |
+| `armed` | 布防方（update-worker / 旧版插件自更新兼容端点） | 已布防看护，等新进程起来；带 `attempt/target/fromNonce` |
 | `done` | **新宿主启动时结账** | 记账 `bootNonce` 与磁盘版本，同时把 `result.restarting` 归一为 `false` |
 | `failed` | 布防方 | 看护没能布防，仅对同一 `attempt` 的本次请求立即转手动重启提示 |
 
@@ -235,18 +235,18 @@ flowchart LR
 `result.hostNonce` 与客户端 `from` 一致，不能凭任意旧 nonce 判 ready。
 
 客户端看到的完成态由 `restartCompletedNonce === 当前 nonce` / 账本 `phase=done && bootNonce === 当前 nonce`
-识别，不会再被 `result.restarting=false` 误判成“宿主没布防重启”。`POST /update` 与
-`POST /plugin-update` 都接受客户端生成的 `attempt` 并写入账本。
+识别，不会再被 `result.restarting=false` 误判成“宿主没布防重启”。`POST /update` 接受客户端生成的
+`attempt` 并写入账本；旧版兼容端点 `POST /plugin-update` 同样处理。
 
 要点：
 
 - 更新**从不编辑 dsh 源码**，只用 `npm install -g` 换包；事务与安装分属独立进程，宿主死掉也会继续跑完。
-- `update.lock` 同时保护「DSH 本体更新」和「插件自更新」；失败记录不删除，只影响展示。
+- `update.lock` 同时保护「DSH 本体更新」和旧版插件自更新兼容端点；失败记录不删除，只影响展示。
 - 看护是**一次性**的（零常驻）：启动确认端口就绪后自己退出。
 
 ---
 
-## 6. 插件自更新：`GET /plugin` + `POST /plugin-update`
+## 6. 插件版本与官方插件页面：`GET /plugin` + `pluginNavigation.openBundle`
 
 ```mermaid
 flowchart TD
@@ -255,17 +255,15 @@ flowchart TD
   C --> D["查 npm dist-tags（当前更新源）<br/>目标 = latest；当前是预发布且 next 更新时用 next"]
   D --> E{"newest > version ?"}
   E -- "是" --> E1["updateAvailable=true<br/>版本号旁 + 「关于」导航项出现小红点"]
-  E -- "否" --> E2["已是最新（点击版本号 = 强制复查）"]
-  E1 --> F["点版本号 → 弹窗 → 更新到 v X"]
-  F --> G["POST /plugin-update { version }"]
-  G --> H{"校验：版本合法 > 当前 且 真实存在于 npm"}
-  H --> I["runPluginUpdate()：<br/>dsh plugin --profile P add dsh-about@target"]
-  I --> J["以**磁盘上的 package.json 版本**为准校验<br/>（不信 pnpm 退出码，防「新版本发布未满 24 小时」静默回退）"]
-  J --> K{"桌面端?"}
-  K -- "是" --> K1["restartRequired=true<br/>提示「退出并重新打开 DeepSeek Harness」"]
-  K -- "否" --> K2["scheduleAutoRestart(2500)<br/>同一套看护 → 自动重启 → 客户端等 nonce → reload"]
-  J -. "link:/file: 本地源码安装" .-> L["拒绝执行并说明原因<br/>（否则会把开发目录替换成 npm 包）"]
+  E -- "否" --> E2["已是最新（仍可点版本号前往官方插件页面查看）"]
+  E1 --> F["点版本号 → pluginNavigation.openBundle('dsh-about')"]
+  F --> G["跳转到官方 Plugins 的 dsh-about 详情页"]
+  G --> H["由官方页面提供更新入口并执行安装/重启校验"]
+  F -. "旧宿主无 pluginNavigation" .-> I["退到 GitHub 项目页"]
+  H -. "本插件界面不再调用" .-> J["旧版宿主兼容端点 POST /plugin-update<br/>仍在宿主保留用于向后兼容"]
 ```
+
+版本号点击不再打开本插件自己的更新弹窗，也不调用 `/plugin-update`；跳转前会收起本页的二级窗口与弹窗（含 GitHub 认证窗口），并通过 `settings.section` 下发的 `close()` 关闭设置界面，让官方插件页面直接露出；插件版本统一交给官方插件页面更新。
 
 ---
 
@@ -281,7 +279,7 @@ flowchart TD
 | `/versions` | 返回空列表（不访问 registry，不提供任何可安装版本） |
 | `/update` | 直接 `409 desktop-managed`（旧客户端 / 手调 API 的最后防线） |
 | 客户端「关于」 | 只读：版本信息 + 一行蓝字「检测到当前环境为桌面应用，更新由桌面应用管理」（与上方各行同款分隔线单开一行，悬停有升级指引）+ GitHub 认证 + 版本更新记录；**不渲染**更新源、检查更新、选版弹窗、报错历史、历史失败诊断 |
-| 插件自更新 | 仍可用（profile 可写、内置 pnpm/dsh CLI），但**不自动重启桌面应用**，返回 `restartRequired` |
+| 插件版本 | 点击版本号跳转到官方插件页面（Plugins → dsh-about），由官方页面处理更新；本插件不再自行安装 |
 
 为什么：桌面端把 dsh 打包在只读 `app.asar` 内，版本随桌面应用整体更新（electron-updater 换安装包），
 与 npm 全局安装是两套东西；对它做 npm 一键更新必然在预检/写入/回滚阶段碰壁。
@@ -297,7 +295,7 @@ flowchart LR
   A --> A3["本地配置：npm config get registry"]
   A3 --> A4["异步 spawnSync 解析（预热缓存）<br/>同步版兜底"]
   B["切换源 POST /source"] --> B1["落盘 source.json<br/>清 npm / 插件版本缓存"]
-  B --> B2["点击源行的「未检测」→ POST /ping<br/>只测被点的那个源，回显 ms / 不可达"]
+  B --> B2["点击源行的「未检测」→ POST /ping<br/>各源独立并行，可同时测多个；回显 ms / 不可达"]
   C["隔离预检安装失败"] --> C1{"npm E404 / ETARGET / EINTEGRITY ?"}
   C1 -- "是" --> C2["改用官方源重跑预检<br/>通过后正式安装沿用官方源<br/>诊断里标注回退原因"]
   C1 -- "否" --> C3["不换源，按普通失败处理"]
@@ -318,8 +316,9 @@ flowchart TD
   D -->|"失败"| D2["记 attemptedOn，保留旧列表"]
   D1 --> E["npmSyncFor：对比 npm 上的版本<br/>标「npm 未发布 / 未标记 latest-next」角标"]
   A --> F["GitHub 认证（可选）：<br/>匿名 60 次/小时（按出口 IP）→ 认证 5000 次/小时"]
-  F --> F1["在线认证：GitHub 设备码授权<br/>start → 打开验证页 → 轮询 poll → 写 auth.json"]
-  F --> F2["自定义：粘贴 PAT"]
+  F --> F0["认证状态按钮：未认证（红）/ 已认证（绿）<br/>点击 → 二级窗口（推荐在线认证，下列两个选项与使用教程）"]
+  F0 --> F1["在线认证：GitHub 设备码授权<br/>start → 打开验证页 → 轮询 poll → 写 auth.json"]
+  F0 --> F2["令牌认证：粘贴 GitHub 个人访问令牌（PAT）"]
   F1 --> F3["优先级：auth.json > GITHUB_TOKEN 环境变量"]
 ```
 
@@ -333,7 +332,7 @@ flowchart TD
 ```mermaid
 flowchart TD
   A["更新结束（ok=false 或回滚）"] --> B["update-state.json 落盘：<br/>stage / checks / 脱敏输出 / 修复建议"]
-  B --> C["recordUpdateFailure → jobs/<id>/failure.json<br/>（永久保留，最多展示 20 条）"]
+  B --> C["recordUpdateFailure → jobs/<id>/failure.json<br/>（按设置保留，关于页最多展示 20 条）"]
   C --> D["/update-status 返回 lastFailure"]
   C --> E["/failure-history 返回全部记录"]
   D --> F{"目标版本 <= 当前已装版本?"}
@@ -369,11 +368,18 @@ flowchart TD
 | `auth.json` | GitHub token（0600，可选） |
 | `releases-cache.json` | 版本更新记录 + 当日已拉取/已尝试标记 |
 | `update-state.json` | 最近一次更新任务状态（阶段、结果、诊断） |
+| `cleanup.json` | 自动清理设置：诊断历史保留时长（`today`/`7d`/`30d`/`never`，默认 `30d`）与快照保留份数（1/2，默认 1） |
+| `last-update-failure.json` | 最近一次失败诊断（历史合并 `jobs/<id>/failure.json`，「关于」最多展示 20 条） |
 | `update.lock` | 跨进程互斥与任务主人 |
-| `jobs/<id>/failure.json` | 历次失败诊断（永久保留，展示上限 20 条） |
-| `jobs/<id>/` | 一次更新任务：`runtime/` 事务脚本、`config.json`、`ready.json`、`commit.json`、`preflight-*/` 临时安装目录 |
-| `update.log` | 阶段流水（便于排查） |
-| `watchdog-ready.json` 等 | 看护启动确认（一次性，用后即弃） |
+| `jobs/<id>/failure.json` | 历次失败诊断（按设置保留，插件设置页展示全部保留记录的摘要） |
+| `jobs/<id>/` | 一次更新任务：`runtime/` 事务脚本、`config.json`、`ready.json`、`claim.json`、`commit.json`、`preflight-*/` 临时安装目录；非失败任务目录启动/任务结束时按最近 10 个与 7 天清理，含 `failure.json` 的按诊断策略清理 |
+| `backups/<snapshot>/` | DSH 更新前的完整旧版快照（约 1.2–1.4 GB）；按设置保留最近 1 或 2 份，待恢复时暂停清理 |
+| `update.log`（超 1 MiB 轮换 `update.log.1`） | 阶段流水（便于排查） |
+| `$DSH_HOME/dsh-watchdog.log`、`.dsh-watchdog*.lock(.guard)`、`.dsh-watchdog-launch-*` | 看护日志、锁与临时载荷（在数据目录之外，同属插件需要清理的残留） |
+
+**卸载清理**：官方侧边栏卸载底层是取消 bundle + `pnpm remove`，不触发 `postuninstall`。宿主在插件热卸载的 `ctx.effect` 清理里启动轮询，等 `pnpm remove` 移除所有 profile 的依赖声明后调用 `lib/uninstall-cleanup.mjs`，清理 `$DSH_HOME/dsh-about/`、看护日志/锁与残留包实体/回退镜像；仍有 profile 共享声明、活动更新/恢复任务或看护运行时保留。命令行卸载用 `scripts/uninstall.mjs` / `uninstall.sh` 执行同一份逻辑。pnpm/npm 共享包缓存不在插件目录，由 pnpm/npm 管理。
+
+**自动清理设置**位于插件详情页的「设置」标签。上方选择诊断历史保留时长（当天 / 7 天 / 30 天 / 永久）和旧版完整快照保留份数（最近 1 份 / 2 份），下方列出快照版本、创建时间、保留状态及诊断摘要。减少份数会删除已有快照时，先确认再保存。`GET /dsh-about/cleanup` 读取设置和明细，`POST` 保存并尝试清理。启动、更新任务结束和每 6 小时也会检查。更新锁占用、更新中或待恢复时延后清理。
 
 ---
 
@@ -390,6 +396,7 @@ flowchart TD
 | POST | `/dsh-about/auth-device/start\|poll\|cancel` | 设备码授权流程 | `auth.json`（成功后） |
 | POST | `/dsh-about/ping` | 测某源延迟（单源 / 全部） | 否 |
 | GET | `/dsh-about/releases` | 版本更新记录（`?force=1` 实时刷新） | `releases-cache.json` |
+| GET/POST | `/dsh-about/cleanup` | 读取自动清理设置 + 快照/诊断列表；保存设置并立即清理 | `cleanup.json`、`backups/`、`jobs/`、`last-update-failure.json` |
 | POST | `/dsh-about/check` | 检查 DSH 是否有更新 | 否 |
 | GET | `/dsh-about/versions` | 可安装版本列表（含 Node 兼容性，桌面端为空） | 否 |
 | POST | `/dsh-about/update` | 发起 DSH 本体更新（body 可带 `attempt`） | `update-state.json`、`jobs/` |
@@ -397,7 +404,7 @@ flowchart TD
 | GET | `/dsh-about/failure-history` | 报错历史 | 否 |
 | GET | `/dsh-about/compatibility` | 已安装插件兼容性提示（活动 profile，官方 `pluginManager` / `app-boot` 判定，末级本地兜底） | 否 |
 | GET | `/dsh-about/plugin` | 插件自身版本 / 安装形态 / 目标版本 | 否 |
-| POST | `/dsh-about/plugin-update` | 插件自更新（body 可带 `attempt`） | profile 依赖 + `update-state.json` |
+| POST | `/dsh-about/plugin-update` | 旧版插件自更新兼容端点（body 可带 `attempt`；界面不再调用） | profile 依赖 + `update-state.json` |
 
 ---
 

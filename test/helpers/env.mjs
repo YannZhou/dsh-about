@@ -19,6 +19,10 @@ process.env.DSH_ABOUT_NPMRC = "off";
 export const DSH_HOME = tmpRoot;
 export const AUTH_FILE = path.join(tmpRoot, "dsh-about", "auth.json");
 export const DATA_DIR = path.join(tmpRoot, "dsh-about");
+// 旧行为回归测试使用固定的历史时间戳（如 finishedAt: 1000）；测试环境显式选择「永久」，
+// 自动清理策略本身由专门的自动清理测试与界面测试覆盖。
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.writeFileSync(path.join(DATA_DIR, "cleanup.json"), JSON.stringify({ diagnosticRetention: "never", backupKeep: 1 }));
 
 /** 直接读盘上的 auth.json（不经过被测代码），验证真实落盘内容。 */
 export function readAuthFile() {

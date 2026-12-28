@@ -47,6 +47,62 @@ test("GET/POST /source lists three sources and persists a valid switch", async (
 	assert.equal(JSON.parse(fs.readFileSync(sourceFile, "utf8")).source, "official");
 });
 
+const postJson = (endpoint, body) => request(host.port, "/dsh-about/" + endpoint, {
+	method: "POST", headers: { "content-type": "application/json", origin: host.url }, body: JSON.stringify(body)
+});
+
+test("switching source changes the registry used by check, including the version metadata", async () => {
+	stub.setGithub(() => jsonResponse([]));
+	stub.setRegistry((url) => {
+		const latest = new URL(url).hostname === "registry.npmjs.org" ? "3.1.0" : "3.2.0";
+		return jsonResponse(url.endsWith("/dist-tags") ? { latest } : { versions: { [latest]: { engines: { node: ">=18" } } } });
+	});
+	for (const [source, domain, version] of [
+		["npmmirror", "registry.npmmirror.com", "3.2.0"], ["official", "registry.npmjs.org", "3.1.0"]
+	]) {
+		assert.equal((await postJson("source", { source })).json.current, source);
+		const start = stub.calls.length;
+		const result = await postJson("check", {});
+		assert.equal(result.json.newest, version, result.body);
+		const urls = stub.calls.slice(start).map(({ url }) => url).filter((url) => url.includes("@deepseek-ai/dsh"));
+		assert.deepEqual(urls, ["https://" + domain + "/-/package/@deepseek-ai/dsh/dist-tags", "https://" + domain + "/@deepseek-ai/dsh"]);
+	}
+});
+
+test("a concurrent source change cannot mix registries inside a running check", async () => {
+	let unblock, signal;
+	const started = new Promise((resolve) => { signal = resolve; });
+	const delay = new Promise((resolve) => { unblock = resolve; });
+	const urls = [];
+	stub.setGithub(() => jsonResponse([]));
+	stub.setRegistry(async (url) => {
+		urls.push(url);
+		if (url.endsWith("/dist-tags")) {
+			signal();
+			await delay;
+			return jsonResponse({ latest: "3.1.0" });
+		}
+		return jsonResponse({ versions: { "3.1.0": {} } });
+	});
+	const pending = postJson("check", {});
+	await started;
+	try {
+		assert.equal((await postJson("source", { source: "npmmirror" })).json.current, "npmmirror");
+	} finally { unblock(); }
+	assert.equal((await pending).json.newest, "3.1.0");
+	assert.deepEqual(urls.map(url => new URL(url).hostname), ["registry.npmjs.org", "registry.npmjs.org"]);
+});
+
+test("a failed registry selection write leaves the active source unchanged", async (t) => {
+	fs.rmSync(sourceFile);
+	fs.mkdirSync(sourceFile);
+	t.after(() => fs.rmSync(sourceFile, { recursive: true, force: true }));
+	const result = await postJson("source", { source: "npmmirror" });
+	assert.equal(result.status, 500);
+	assert.match(result.json.error, /保存更新源失败/);
+	assert.equal((await request(host.port, "/dsh-about/source")).json.current, "official");
+});
+
 test("POST /ping measures one source and reports reachability", async () => {
 	stub.setRegistry(() => jsonResponse({ latest: "3.1.0" }));
 	const response = await request(host.port, "/dsh-about/ping", {

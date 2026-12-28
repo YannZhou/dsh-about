@@ -4,8 +4,10 @@
 
 | 文件 | 半体 | 职责 |
 |---|---|---|
-| `lib/index.js` | 宿主（Cordis 加载） | 注册 `/dsh-about/*` 同源 HTTP 路由（source / auth / auth-test / auth-device / ping / describe / releases / check / versions / update / update-status / compatibility / plugin / plugin-update）；更新源选择与持久化、GitHub 认证与配额回显、延迟检测；拉取 npm 与 GitHub Releases 数据；执行 `npm install -g`（dsh 本体）与 `dsh plugin add`（插件自身）；自动重启看护 |
-| `lib/client.js` | 浏览器（`window.__ModuleLoader__` 模块） | 注册「关于」设置分区（`settings.section`，id: `about`）与导航图标（`settings.section.icon`）：图标在插件有新版时绘制小红点；版本行、插件版本行（自更新）、更新源下拉、检查更新 / 一键更新弹窗、插件自更新弹窗、版本更新记录 |
+| `lib/index.js` | 宿主（Cordis 加载） | 注册 `/dsh-about/*` 同源 HTTP 路由（source / auth / auth-test / auth-device / ping / describe / releases / check / versions / update / update-status / compatibility / cleanup / plugin / plugin-update）；更新源选择与持久化、GitHub 认证与配额回显、延迟检测；拉取 npm 与 GitHub Releases 数据；执行 `npm install -g`（dsh 本体）与 `dsh plugin add`（旧版插件自更新兼容端点）；自动重启看护；按自动清理设置裁剪诊断历史与快照 |
+| `lib/client.js` | 浏览器（`window.__ModuleLoader__` 模块） | 注册「关于」设置分区（`settings.section`，id: `about`）、导航图标（`settings.section.icon`）与插件详情页「设置」的自动清理面板（`plugins.bundle.settings`，id: `dsh-about-cleanup`）：图标在插件有新版时绘制小红点；版本行、插件版本行（点版本号跳转官方插件页面、收起本页弹窗并调用宿主 `close()` 关闭设置界面）、更新源下拉（各源延迟并行检测）、检查更新 / 一键更新弹窗、认证状态按钮与二级窗口（在线认证 / 令牌认证 / 使用教程）、版本更新记录（刷新右对齐） |
+| `lib/uninstall-cleanup.mjs` | 共享清理模块 | 卸载后安全删除运行期数据、日志/锁与残留包实体；`scripts/postuninstall.js` / `uninstall.mjs` / `uninstall.sh` 与宿主自动卸载钩子共用 |
+| `lib/cleanup.mjs` / `lib/cleanup-policy.mjs` | 自动清理模块 | 诊断历史保留时长（当天 / 7 天 / 30 天 / 永久）与旧版完整快照保留份数（1 或 2）的配置读写、快照列出（版本 + 创建时间）与自动清理；诊断读取按保留时长过滤；默认 30 天 / 保留 1 份 |
 
 - 宿主半体由 `cordis.patch.yml` 挂载；浏览器半体由包内 `dsh.client` 清单 + `exports["./client"]` 自动发现打包（`@deepseek-ai/dsh-client-modules` 机制），无需手动注册。
 - **零运行时依赖**：semver 已内嵌（`lib/semver.js`，与 node-semver 语义对齐并经全量对比测试）。clone 即可装、即装即用。
@@ -14,19 +16,21 @@
 
 - 宿主路由 `/dsh-about/*` **仅允许回环地址访问**：同时校验 socket 对端地址与 `Host` 头（防 DNS 重绑定），因此经远程访问/反向代理公网域名打开时会拒绝——这是有意的本机管理边界；跨站 GET 用 `Sec-Fetch-Site` 拦截，跨站 POST 用 Origin 白名单 + JSON 预检双重防护（CSRF）。
 - `/update` 是破坏性端点：并发互斥（同一时刻只允许一个安装任务），且目标版本必须**已存在于 npm 注册表**且比当前新。
-- `/plugin-update`（插件自更新）同级别防护，且与 `/update` **互相排斥**（都要动包树）；额外拒绝 `link:` / `file:` 本地安装——否则会把开发者的源码目录替换成 npm 包。
-- 自更新只用 `dsh plugin add`（与插件市场同一条命令）：显式指定版本号，可绕开 pnpm「新版本发布未满 24 小时」的静默回退；装完以**磁盘上的 package.json 版本**为准校验，不信 pnpm 的退出码（防假成功）。
+- `/plugin-update`（旧版插件自更新兼容端点）同级别防护，且与 `/update` **互相排斥**（都要动包树）；额外拒绝 `link:` / `file:` 本地安装——否则会把开发者的源码目录替换成 npm 包。**客户端已不再调用它**：点击插件版本号改为经官方 `pluginNavigation.openBundle("dsh-about")` 跳转到 Plugins 的官方插件页面，由官方统一更新。
+- 官方插件页面与插件市场共用同一套安装/更新校验，避免本插件自维护安装逻辑造成版本不统一。
 - `npm install -g` 带 5 分钟超时与进程组终止，安装输出尾部回显到弹窗，便于排查。
 - GitHub token（可选）只落盘到 `$DSH_HOME/dsh-about/auth.json`（`0600`）；接口单向写入、只回掩码，响应体与日志都不含明文。`/auth-test` 只发起一次 `api.github.com` 请求，不接受任意 URL 或任意头。
 - 更新通过 npm 替换 dsh 包，不编辑核心源码；更新/看护任务可以独立于宿主存活。卸载前检查其他 profile 与活动/恢复任务，避免删除仍被使用的共享数据。
+- 自动清理：配置保存在 `$DSH_HOME/dsh-about/cleanup.json`；`GET /dsh-about/cleanup` 返回设置、旧版完整快照列表（版本 / 创建时间 / 是否保留）与诊断摘要。`POST /dsh-about/cleanup` 校验并保存后调用 `applyCleanUpPolicies()`，并返回清理结果（`cleanup.skipped` 表示延后，`cleanup.failed` 表示未全部清理）。宿主启动（3 秒后）、每 6 小时、更新 worker 结束、保存设置时都会按设置清理；清理与更新共用一把锁，锁被占用、更新进行中或待恢复时都跳过。更新旧失败记录读取也会按保留时长过滤隐藏。
+- 官方插件侧边栏卸载底层是取消 bundle 再 `pnpm remove`，pnpm 不执行包的 `postuninstall`。宿主在插件被热卸载（`ctx.effect` 清理）后轮询各 profile 清单，等 `pnpm remove` 移除了依赖声明且没有活动更新/看护时，调用 `lib/uninstall-cleanup.mjs` 自动清理 `$DSH_HOME/dsh-about/`、看护日志/锁与残留包实体；命令行卸载仍可用 `scripts/uninstall.mjs` / `uninstall.sh` 手动清理同一组路径。
 
-## GitHub 认证（在线认证 / 自定义 PAT）
+## GitHub 认证（状态按钮 + 二级窗口：在线认证 / 令牌认证）
 
 匿名调用 GitHub REST 按**出口 IP** 计 60 次/小时——共享代理、机房节点、公司出口很容易被打满，
 届时「版本更新记录」显示「获取版本更新失败：GitHub 接口返回 403」，且没有任何自助恢复手段。
 配置 token 后按**账号**计 5000 次/小时。
 
-两条获取路径，落地同一份凭据、同一套掩码回显：
+「GitHub 认证」行右侧是紧凑的认证状态按钮：未认证显示红色「未认证」，已认证（token 或 `GITHUB_TOKEN`）显示绿色「已认证」；点击打开二级窗口。窗口顶部提示推荐在线认证，并提供两条获取路径，落地同一份凭据、同一套掩码回显：
 
 - **在线认证**：GitHub 设备码授权（`POST /auth-device/start|cancel|poll`）。client_id **随包内置**
   （公开标识符，设备码流程不需要 `client_secret`，所以能随公开仓库分发），可用
@@ -35,7 +39,7 @@
   之后按 GitHub 给的 interval 轮询 `poll`，成功即在同一进程内写盘生效。
   前置条件：OAuth App 上必须**启用 Device Flow**；未启用时 GitHub 对任何 client_id 都返回 404，
   因此**404 不能当 client_id 对错的判据**。
-- **自定义**：手动粘贴 PAT。
+- **令牌认证**（原「输入 token」）：在「认证」按钮打开的二级窗口里手动粘贴 PAT；窗口顶部同时提供「在线认证」与「令牌认证」两个选项，推荐使用在线认证；选中任一选项后下方展示对应使用教程。
 
 - 存储：`$DSH_HOME/dsh-about/auth.json`（`0600`），只含 `token` 一个字段；
   `POST /auth` 传空串即删除该文件（唯一能删凭据的入口）。行距/空白先裁剪再落盘。
@@ -81,7 +85,7 @@
 | `background-launch.mjs` / `background-entry.mjs` | 脱离宿主派发和安全传递环境 |
 | `update-state.mjs` / `update-recovery.mjs` | 文件锁、任务所有者与异常恢复 |
 
-Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超时必须确认其 `KillMode=control-group` 单元已停止后才回滚。敏感环境以 `0600` 临时文件传递。正式安装中断时保留已有快照并阻止新安装，使用 `node scripts/recover-update.mjs` 显式恢复。成功更新只保留最近一份快照，任务结束与宿主启动时自动清理更早的备份和过期 `jobs/` 目录；含 `failure.json` 的任务目录会被保留用于诊断。
+Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超时必须确认其 `KillMode=control-group` 单元已停止后才回滚。敏感环境以 `0600` 临时文件传递。正式安装中断时保留已有快照并阻止新安装，使用 `node scripts/recover-update.mjs` 显式恢复。成功更新默认保留最近 1 份快照，可改为 2 份。含 `failure.json` 的任务目录按诊断历史保留时长清理。
 
 > **部署限制**：后台 worker/看护依赖 systemd **user** transient unit（Linux）或 detached 进程（macOS/Windows）。如果 dsh 以 system 级 systemd 服务运行且没有可用的 user manager，更新 worker 会留在宿主 service 的 cgroup 中，宿主退出时可能被 systemd 一并清理；Windows 宿主机若被一个 `KILL_ON_JOB_CLOSE` 的 Job Object 管理，detached 子进程也可能随宿主 Job 关闭而终止。这两种部署请改用用户级 unit/由 service 自身管理重启，或自行确保 worker 能脱离宿主生命周期。
 
@@ -118,7 +122,7 @@ Linux systemd 下，事务与 npm 安装分属独立 transient unit。安装超�
 - `POST /dsh-about/update` 直接 `409 desktop-managed`（不再进入预检/安装），`GET /dsh-about/versions` 返回空列表，避免旧客户端或手调 API 触发对只读 `app.asar` 的写入与不可恢复的回滚；
 - `POST /dsh-about/check` 只按官方 RC 通道（npm `latest/next`）判断是否有更新，alpha 等开发者预览版仅作为 `preview` 详情返回——官方桌面端跟随 RC、不安装预览版；
 - 客户端「关于」变为只读展示：显示平台、当前版本（随桌面应用更新）、插件版本与版本更新记录，隐藏「检查更新 / 选择版本安装」；整块更新区（含更新源下拉、报错历史入口、历史失败诊断）都不渲染，也不再显示「桌面应用管理」卡片与页底小字，只在版本信息行下方保留一行说明（与上方各行同款分隔线单开一行、蓝字，引导文案放悬停提示）；
-- 插件自更新（`dsh plugin add`）仍可用（profile 可写、内置 pnpm/dsh CLI），但**不自动重启桌面应用**，返回 `restartRequired:true` 并提示退出并重新打开 DeepSeek Harness。
+- 点击插件版本号仍会跳转到官方插件页面（Plugins → dsh-about），由官方页面处理插件更新；本插件界面不再自行发起插件安装。
 
 `resolveInstallContext()` 额外拒绝 `*.asar` 内的包根，作为预检修复后仍可能触发写入的第二道防线。普通 npm/Node 宿主（含 Linux）`managed=false`，原有行为不变。
 

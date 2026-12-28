@@ -50,6 +50,10 @@ export function makeFixture(mode = "success") {
  if(config.mode==='blocked' && old===0) console.log('2 packages had install scripts blocked because they are not covered by allowScripts:');
  `);
  const context = { installRoot, binDir, prefix, currentVersion: "1.2.3", npm: { command: process.execPath, argsPrefix: [installer], shell: false } };
+ const directory = path.join(base, "dsh-home", "dsh-about");
+ fs.mkdirSync(directory, { recursive: true });
+ // 历史恢复测试不期望旧时间戳的诊断被默认 30 天清理；显式设为「永久」。
+ fs.writeFileSync(path.join(directory, "cleanup.json"), JSON.stringify({ diagnosticRetention: "never", backupKeep: 1 }));
  return { ...data, context, config: { directory: path.join(base, "dsh-home", "dsh-about"), backupDir: path.join(base, "dsh-home", "dsh-about", "backups"), context, target: "1.2.4", registry: "https://registry.fixture.invalid/", allowScriptsArgs: ["--allow-scripts=fixture-native"], allowAllScripts: true },
   set(values) { fs.writeFileSync(configFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(configFile, "utf8")), ...values })); },
   cleanup() { fs.rmSync(base, { recursive: true, force: true }); }

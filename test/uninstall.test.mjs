@@ -46,6 +46,20 @@ test("unreadable/malformed profile manifest conservatively retains data",t=>{
 test("linked profiles are included before cleaning shared data",{skip:process.platform==="win32"},t=>{
  const f=fixture(t); declare(f); const old=path.join(f.home,"profiles","web"), target=path.join(f.home,"linked-profile"); fs.renameSync(old,target); fs.symlinkSync(target,old,"dir"); uninstall(f); assert(fs.existsSync(f.data));
 });
+test("official sidebar uninstall cleanup waits until the profile removes the package declaration", async t=>{
+ const f=fixture(t); declare(f,{ dependencies:{"dsh-about":"2.1.0"}, dsh:{ profile:{ bundles:["@deepseek-ai/dsh-base","dsh-about"] } } });
+ const { scheduleUninstallCleanup } = await import("../lib/index.js");
+ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+ const oldHome=process.env.DSH_HOME; process.env.DSH_HOME=f.home;
+ try {
+  scheduleUninstallCleanup();
+  await sleep(350);
+  assert(fs.existsSync(path.join(f.data,"auth.json")), "profile 仍声明插件时保留运行期数据");
+  fs.writeFileSync(path.join(f.home,"profiles","web","package.json"), JSON.stringify({ name:"dsh-profile-web", private:true, dsh:{ profile:{ bundles:["@deepseek-ai/dsh-base"] } } }));
+  await sleep(1000);
+  assert(!fs.existsSync(f.data), "官方卸载移除声明后自动清理运行期数据");
+ } finally { if(oldHome===undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME=oldHome; }
+});
 test("secureBackup creates 0600 files, tightens old backups and rejects symlinks",t=>{
  const f=fixture(t); const file=path.join(f.home,"credentials.bak"); secureBackup(file,"fake-token");
  if(process.platform!=="win32") { assert.equal(fs.statSync(file).mode&0o777,0o600); fs.chmodSync(file,0o664); }

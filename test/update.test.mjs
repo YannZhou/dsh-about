@@ -247,6 +247,20 @@ test("timeout stops stubborn installer and descendant writes before rollback", {
  assert.match(report.hint, /代理|更新源/);
 });
 
+test("default failure hint hands the diagnosis to DeepSeek Harness for temporary-environment verification", t => {
+ const f = fixture(t);
+ const report = lastUpdateFailure(f.config.directory, {
+  id: "hint-job", kind: "dsh", target: "1.2.4", inProgress: false, stage: "failed", finishedAt: 1,
+  result: { ok: false, failureStage: "installing", out: "unexpected fixture failure", rolledBack: true, instaledVersion: "1.2.3" }
+ });
+ assert.match(report.hint, /DeepSeek Harness/);
+ assert.match(report.hint, /临时环境复现并验证修复/);
+ writeJsonAtomic(path.join(f.config.directory, "last-update-failure.json"), { ...report, hint: "可将这份诊断交给 Astra，在临时环境复现并验证修复。" });
+ const legacy = lastUpdateFailure(f.config.directory, { inProgress: false, result: { ok: true } });
+ assert.match(legacy.hint, /DeepSeek Harness/);
+ assert.doesNotMatch(legacy.hint, /Astra/);
+});
+
 test("termination failure keeps the snapshot and never rolls back over a live writer", { skip: process.platform === "win32" }, async t => {
  const f = fixture(t, "hang");
  let pid;
