@@ -121,10 +121,12 @@ test("diagnostics history respects the configured retention when read", (t) => {
 });
 
 test("GET/POST cleanup over HTTP lists snapshots and applies post saves", async (t) => {
-	// 宿主在启动约 3 秒后会按默认设置执行一次自动清理（快照保留 1 份）；先等它跑完，
-	// 否则 CI 慢机上它可能恰好在本用例写入两份快照后并发裁掉较旧的一份，造成假失败。
-	const waitMs = 3600 - (Date.now() - hostStartedAt);
-	if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+	// 宿主在启动约 3 秒后会按默认设置执行一次自动清理（快照保留 1 份）；先等它真正跑完，
+	// 否则它可能恰好在本用例写入两份快照后并发裁掉较旧的一份，造成假失败。
+	// 必须始终让出一次事件循环（+50ms）：前序用例若已同步阻塞到 3 秒以后，逾期的定时器
+	// 此时还没被调度，不先让出就会在稍后的 await 里执行并裁掉刚写好的夹具。
+	const waitMs = Math.max(0, 3600 - (Date.now() - hostStartedAt)) + 50;
+	await new Promise((resolve) => setTimeout(resolve, waitMs));
 	const backDir = path.join(DATA_DIR, "backups");
 	const jobsDir = path.join(DATA_DIR, "jobs");
 	const now = Date.now();
