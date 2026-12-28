@@ -29,11 +29,12 @@
 
 ## 卸载
 
-推荐直接在 DeepSeek Harness 左侧的插件侧边栏点击「卸载」。官方卸载会移除 profile 依赖、挂载层与客户端模块；运行中的宿主随后会自动清理本插件写入的 `$DSH_HOME/dsh-about/` 运行期数据（版本记录缓存、更新源、GitHub token、更新状态/失败记录/快照/任务）、看护日志与锁文件以及残留的包实体/回退镜像，不把残留留给用户。没有其他 profile 仍声明本插件、且没有正在进行的更新/恢复任务或活动看护时才会删除；否则保留共享数据。
+卸载本插件有两种方式，任选其一：
 
-若使用命令行卸载（pnpm 不会执行依赖包的 `postuninstall` 生命周期），请在完整项目目录补跑一次清理脚本：POSIX 用 `bash scripts/uninstall.sh`，Windows 用 `node scripts/uninstall.mjs`。两个入口与宿主自动清理共用同一份判断逻辑。
+1. **在官方插件侧边栏卸载**：在 DeepSeek Harness 左侧的插件侧边栏找到本插件，点击「卸载」。
+2. **命令行卸载**：执行 `dsh plugin --profile web remove dsh-about`，再在完整项目目录补跑一次清理脚本（POSIX 用 `bash scripts/uninstall.sh`，Windows 用 `node scripts/uninstall.mjs`）。
 
-> 用户级 `~/.npmrc` 中保护 `dsh` 本体手动升级的 `allow-scripts` 白名单默认保留（不删掉它，否则下次手动升级 dsh 可能缺原生模块）；确实要一并清掉时用 `DSH_ABOUT_NPMRC_CLEANUP=1` 运行清理脚本。
+> 更完整的卸载说明见 [安装手册](docs/INSTALL.md)。
 
 **旧 scoped 安装迁移**：如果之前装的是 `@yannzhou/dsh-about`，请先卸载 `@yannzhou/dsh-about`，再按上面的安装方式安装 `dsh-about`。
 
